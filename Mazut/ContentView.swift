@@ -57,6 +57,7 @@ struct TabBackgroundView: View {
 
 struct ContentView: View {
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     /// External source for songs (opens in the browser).
     private let downloadURL = URL(string: "https://st-tancpol.ru/music")!
 
@@ -82,6 +83,8 @@ struct ContentView: View {
     @State private var nowPlayingID: String?
     /// Library sort criterion (default: date). Persisted across launches.
     @AppStorage("librarySort") private var librarySortRaw = LibrarySort.date.rawValue
+    /// "New artist" field in the Add to Playlist sheet.
+    @State private var newArtistName = ""
 
     // MARK: - Playlists and playback queue
 
@@ -94,6 +97,16 @@ struct ContentView: View {
     /// Current playback queue and whether to advance to the next song when it finishes.
     @State private var playQueue: [CachedSong] = []
     @State private var autoAdvance = false
+    /// The open song's A–B loop is restored from / saved to its practice.json —
+    /// only when the user picked the song (library tap, next/previous in the
+    /// library, fresh separation). False for playlist playback and for a song the
+    /// app moved on to by itself (shuffle at a song's end): no saved loop is
+    /// applied, so it can't trap playback, and loop edits there aren't saved.
+    /// Its own flag, not `!autoAdvance`: shuffle advances with autoAdvance false.
+    @State private var persistLoop = false
+    /// The song's stored loop while `persistLoop` is false — written back as is
+    /// by savePractice (speed/tempo changes), without re-reading the file.
+    @State private var storedLoop: PracticeSettings.SavedLoop?
     /// Pause (seconds) between songs in the current playlist.
     @State private var playbackDelay = 0
     /// Task that waits out the pause, then plays the next song (cancelled on manual action).
@@ -110,6 +123,15 @@ struct ContentView: View {
     @State private var loopHintTask: Task<Void, Never>?
     /// Bumped on a refused loop action — drives the warning haptic.
     @State private var loopRejectCount = 0
+    /// Player: loop / speed / metronome controls shown (false = collapsed, more room
+    /// for the stems). Persisted across launches.
+    /// Collapsed by default (new key, so an old stored "expanded" doesn't win).
+    /// Plain @State, written through to UserDefaults on toggle: an @AppStorage
+    /// change arrives via UserDefaults observation, outside withAnimation's
+    /// transaction, so the panel just popped in while only the toggle animated.
+    @State private var playerControlsExpanded =
+        UserDefaults.standard.bool(forKey: Self.playerControlsExpandedKey)
+    private static let playerControlsExpandedKey = "playerControlsExpandedV2"
 
     // MARK: - Song tempo (metronome)
 
@@ -125,16 +147,22 @@ struct ContentView: View {
     @State private var bpmBeforePlayer: Int?
 
     var body: some View {
-        Group {
+        // The tabs stay in the hierarchy while the player covers them: swapping
+        // one for the other (if/else) rebuilt the tabs on every return from a
+        // song, so the Songs list lost its scroll position.
+        ZStack {
+            tabs
+                .allowsHitTesting(!engine.isLoaded)
+                .accessibilityHidden(engine.isLoaded)
             if engine.isLoaded {
                 playerView
-            } else {
-                tabs
+                    // Opaque, so the tabs underneath never show through.
+                    .background(Color(.systemBackground).ignoresSafeArea())
             }
         }
         // Dark everywhere — the tabs' wallpaper is dark (light-mode near-black text
         // is unreadable on it) and the player matches the rest of the app. Set on
-        // the outer Group, not on `tabs`, so the player gets it too.
+        // the outer ZStack, not on `tabs`, so the player gets it too.
         .preferredColorScheme(.dark)
         .onAppear {
             library = StemCache.library()
@@ -142,6 +170,12 @@ struct ContentView: View {
             engine.onPlaybackFinished = { playNext() }
             engine.onRemoteNext = { playNextManual() }
             engine.onRemotePrevious = { playPrevious() }
+            engine.onLoopEdited = { if persistLoop { savePractice() } }
+        }
+        // Leaving the foreground: write a loop nudge still waiting out its
+        // debounce now — the app may be suspended or killed before it fires.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { engine.flushPendingLoopSave() }
         }
         // The metronome follows the song's speed (rate resets to 1 on unload,
         // so the Metronome tab is back at the plain BPM).
@@ -222,7 +256,7 @@ struct ContentView: View {
                             // Queue = the whole (sorted) library → manual switching works,
                             // but without auto-advance at the end of the song.
                             playbackDelay = 0
-                            openCached(song, queue: songs, autoAdvance: false)
+                            openCached(song, queue: songs, autoAdvance: false, restoresLoop: true)
                         } label: {
                             SongRow(song: song)
                                 .contentShape(Rectangle())
@@ -338,6 +372,34 @@ struct ContentView: View {
     /// Side inset for the library rows.
     private static let listSideInset: CGFloat = 18
 
+    // MARK: - Artists (recognised songs, grouped)
+
+    /// Grouping key for a song's artist (case-insensitive; "" = unknown artist).
+    nonisolated private static func artistKey(_ song: CachedSong) -> String {
+        song.artist.lowercased()
+    }
+
+    /// Artists A–Z with display name and song count. Only recognised songs —
+    /// ones without an artist aren't grouped.
+    private var artistGroups: [(key: String, name: String, count: Int)] {
+        Dictionary(grouping: library.filter { !$0.artist.isEmpty }, by: Self.artistKey)
+            .map { key, songs in (key: key, name: songs[0].artist, count: songs.count) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// An artist's songs, in the library's sort order.
+    private func songs(byArtist key: String) -> [CachedSong] {
+        sortedLibrary.filter { Self.artistKey($0) == key }
+    }
+
+    /// Give a song an artist (stored in its meta.json) and reload the library.
+    private func assignArtist(_ artist: String, to song: CachedSong) {
+        let trimmed = artist.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        StemCache.setArtist(key: song.id, artist: trimmed)
+        library = StemCache.library()
+    }
+
     // MARK: - Tab: Playlists
 
     private var playlistsTab: some View {
@@ -364,31 +426,83 @@ struct ContentView: View {
     }
 
     private var playlistsContent: some View {
-        Group {
-            if playlists.isEmpty {
+        let artists = artistGroups
+        return Group {
+            if playlists.isEmpty && artists.isEmpty {
                 playlistsEmptyState
             } else {
                 List {
-                    ForEach(playlists) { playlist in
-                        NavigationLink {
-                            PlaylistDetailView(
-                                playlistID: playlist.id,
-                                playlists: $playlists,
-                                library: library,
-                                onPlay: { song, queue, delay in
-                                    playbackDelay = delay
-                                    openCached(song, queue: queue, autoAdvance: true, autoPlay: true)
+                    Section("Playlists") {
+                        if playlists.isEmpty {
+                            Text("Create a playlist with +, then add songs by swiping right in the Songs tab.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(playlists) { playlist in
+                            NavigationLink {
+                                PlaylistDetailView(
+                                    playlistID: playlist.id,
+                                    playlists: $playlists,
+                                    library: library,
+                                    onPlay: { song, queue, delay in
+                                        playbackDelay = delay
+                                        openCached(song, queue: queue, autoAdvance: true, autoPlay: true)
+                                    }
+                                )
+                            } label: {
+                                playlistRow(playlist)
+                            }
+                        }
+                        .onDelete { offsets in deletePlaylists(offsets) }
+                    }
+                    // Automatic, one per artist of the recognised songs.
+                    if !artists.isEmpty {
+                        Section("Artists") {
+                            ForEach(artists, id: \.key) { artist in
+                                NavigationLink {
+                                    artistDetail(key: artist.key)
+                                } label: {
+                                    artistRow(name: artist.name, count: artist.count)
                                 }
-                            )
-                        } label: {
-                            playlistRow(playlist)
+                            }
                         }
                     }
-                    .onDelete { offsets in deletePlaylists(offsets) }
                 }
                 .scrollContentBackground(.hidden)
             }
         }
+    }
+
+    private func artistRow(name: String, count: Int) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.fill")
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.body)
+                Text("\(count) \(songPlural(count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// An artist's songs, played like a playlist (auto-advance through them).
+    private func artistDetail(key: String) -> some View {
+        let songs = songs(byArtist: key)
+        return List {
+            ForEach(songs) { song in
+                Button {
+                    playbackDelay = 0
+                    openCached(song, queue: songs, autoAdvance: true, autoPlay: true)
+                } label: {
+                    SongRow(song: song)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .navigationTitle(songs.first?.artist ?? "Artist")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var playlistsEmptyState: some View {
@@ -981,6 +1095,7 @@ struct ContentView: View {
                         }
                     }
                 }
+                artistsSection(for: song)
             }
             .navigationTitle("Add to Playlist")
             .navigationBarTitleDisplayMode(.inline)
@@ -989,7 +1104,55 @@ struct ContentView: View {
                     Button("Cancel") { songToAdd = nil }
                 }
             }
-            .onAppear { newPlaylistName = "" }
+            .onAppear { newPlaylistName = ""; newArtistName = "" }
+        }
+    }
+
+    /// Add to Playlist sheet: the song's artist (one per song) — tap another one to
+    /// move the song to it, or type a new one. Reads the song from `library`, not
+    /// the sheet's snapshot, so the checkmark follows a change made here.
+    private func artistsSection(for song: CachedSong) -> some View {
+        let current = library.first { $0.id == song.id } ?? song
+        let currentKey = Self.artistKey(current)
+        return Section {
+            ForEach(artistGroups, id: \.key) { artist in
+                Button {
+                    if artist.key != currentKey { assignArtist(artist.name, to: song) }
+                    songToAdd = nil
+                } label: {
+                    HStack {
+                        Text(artist.name)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if artist.key == currentKey {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            HStack {
+                TextField("New artist", text: $newArtistName)
+                Button("Set") {
+                    assignArtist(newArtistName, to: song)
+                    newArtistName = ""
+                    songToAdd = nil
+                }
+                .disabled(newArtistName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            // Only when one is stored (set here or from the file's tag); a song
+            // named "Artist - Title" falls back to that name afterwards.
+            if !current.storedArtist.isEmpty {
+                Button("Remove Artist", role: .destructive) {
+                    StemCache.setArtist(key: song.id, artist: "")
+                    library = StemCache.library()
+                    songToAdd = nil
+                }
+            }
+        } header: {
+            Text("Artists")
+        } footer: {
+            Text("A song has one artist; it shows up under that artist in Playlists.")
         }
     }
 
@@ -1046,6 +1209,11 @@ struct ContentView: View {
         waveformTask?.cancel()
         waveformLevels = nil
         engine.unload()
+        // Leaving the player silences the metronome (started there for the song).
+        if metronome.isRunning {
+            if timingCoach.isListening { stopListeningAndReport() }
+            metronome.stop()
+        }
         if let b = bpmBeforePlayer { metronome.bpm = b }
         bpmBeforePlayer = nil
         detectedBPM = nil
@@ -1056,6 +1224,8 @@ struct ContentView: View {
         nowPlayingID = nil
         playQueue = []
         autoAdvance = false
+        persistLoop = false
+        storedLoop = nil
         playbackDelay = 0
         library = StemCache.library()
     }
@@ -1146,12 +1316,16 @@ struct ContentView: View {
 
     /// Load a cached song into the mixer without re-running separation.
     /// `queue` is the playback queue, `autoAdvance` whether to advance to the next
-    /// song at the end, `autoPlay` whether playback starts immediately.
+    /// song at the end, `autoPlay` whether playback starts immediately,
+    /// `restoresLoop` whether the song's saved A–B loop applies (see persistLoop).
     private func openCached(_ song: CachedSong, queue: [CachedSong],
-                            autoAdvance: Bool, autoPlay: Bool = false) {
+                            autoAdvance: Bool, autoPlay: Bool = false,
+                            restoresLoop: Bool = false) {
         delayTask?.cancel()
         self.playQueue = queue
         self.autoAdvance = autoAdvance
+        // Before engine.load: it delivers a pending (debounced) loop save for the
+        // previous song, which must still see that song's persistLoop.
         // Carry over settings (volume / mute / solo) from the previous song.
         let prev = Dictionary(stems.map { ($0.kind, $0) }, uniquingKeysWith: { a, _ in a })
         let assigned = StemKind.allCases.map { kind -> Stem in
@@ -1168,14 +1342,21 @@ struct ContentView: View {
         do {
             if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
             try engine.load(stems: stems)
+            persistLoop = restoresLoop
             nowPlayingTitle = song.name
             nowPlayingID = song.id
-            restorePractice(stems: song.stems)
+            // Now Playing first: restorePractice (speed, jump to A) republishes
+            // it, and must not show the previous song's title/artwork meanwhile.
             engine.setNowPlaying(title: song.title, artist: song.artist,
                                  artworkURL: song.artworkURL)
+            restorePractice(stems: song.stems)
             if autoPlay { engine.play() }
         } catch {
             loadError = error.localizedDescription
+            // The engine is half rebuilt and persistLoop / nowPlayingID still
+            // describe the previous song — a later loop or speed save would land
+            // in its practice.json. Close the player cleanly instead.
+            backToList()
         }
     }
 
@@ -1242,7 +1423,8 @@ struct ContentView: View {
             engine.seek(to: 0)   // no previous song → just rewind to start
             return
         }
-        openCached(playQueue[i - 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
+        openCached(playQueue[i - 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
+                   restoresLoop: !autoAdvance)
     }
 
     /// Manual (button) — next song in the queue (random if shuffle is enabled,
@@ -1251,25 +1433,47 @@ struct ContentView: View {
         guard let i = currentQueueIndex else { return }
         if shuffleEnabled {
             guard let next = randomOtherSong(excluding: i) else { return }
-            openCached(next, queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
+            openCached(next, queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
+                       restoresLoop: !autoAdvance)
             return
         }
         guard i + 1 < playQueue.count else { return }
-        openCached(playQueue[i + 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
+        openCached(playQueue[i + 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
+                   restoresLoop: !autoAdvance)
     }
 
     // MARK: - Transport
 
     private var transportBar: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 0) {
+            transportHeader
+            if playerControlsExpanded {
+                practiceControls
+                    .padding(.horizontal)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                    // Slides down from under the header as the space opens (no
+                    // fade). The header is opaque and drawn on top (zIndex), and
+                    // .clipped() below cuts off what's still above the bar.
+                    .transition(.move(edge: .top))
+            }
+        }
+        .clipped()
+    }
+
+    /// Timeline, transport buttons and the expand toggle. Opaque black and above the
+    /// practice controls, so they slide out from underneath it instead of showing
+    /// through while animating.
+    private var transportHeader: some View {
+        VStack(spacing: 10) {
             SongTimelineView(engine: engine, levels: waveformLevels)
 
-            HStack(spacing: 24) {
+            HStack(spacing: 22) {
                 Button {
                     shuffleEnabled.toggle()
                 } label: {
                     Image(systemName: "shuffle")
-                        .font(.system(size: 18))
+                        .font(.system(size: 16))
                         .foregroundStyle(shuffleEnabled ? Color.accentColor : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -1278,21 +1482,21 @@ struct ContentView: View {
                     playPrevious()
                 } label: {
                     Image(systemName: "backward.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: 22))
                 }
 
                 Button {
                     engine.togglePlayPause()
                 } label: {
                     Image(systemName: engine.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 56))
+                        .font(.system(size: 44))
                 }
 
                 Button {
                     playNextManual()
                 } label: {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: 22))
                 }
                 .disabled(!canGoNext)
 
@@ -1300,12 +1504,24 @@ struct ContentView: View {
                     repeatEnabled.toggle()
                 } label: {
                     Image(systemName: "repeat")
-                        .font(.system(size: 18))
+                        .font(.system(size: 16))
                         .foregroundStyle(repeatEnabled ? Color.accentColor : .secondary)
                 }
                 .buttonStyle(.plain)
             }
 
+            controlsToggle
+        }
+        .padding(.horizontal)
+        .padding(.top, 12)
+        .padding(.bottom, 6)
+        .background(Color.black)
+        .zIndex(1)
+    }
+
+    /// Loop, speed and metronome — the collapsible part of the player.
+    private var practiceControls: some View {
+        VStack(spacing: 12) {
             loopBar
             if let loopHint {
                 Text(loopHint)
@@ -1317,7 +1533,42 @@ struct ContentView: View {
             speedBar
             metronomeBar
         }
-        .padding()
+    }
+
+    /// Collapses / expands the loop, speed and metronome controls. While collapsed it
+    /// shows small icons for whatever is still active, so nothing is "hidden on".
+    private var controlsToggle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.3)) { playerControlsExpanded.toggle() }
+            UserDefaults.standard.set(playerControlsExpanded, forKey: Self.playerControlsExpandedKey)
+        } label: {
+            HStack(spacing: 8) {
+                if !playerControlsExpanded {
+                    if engine.isLoopEnabled {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    if abs(engine.rate - 1) > 0.001 {
+                        Text("\(Int((engine.rate * 100).rounded()))%")
+                            .monospacedDigit()
+                    }
+                    if metronome.isRunning {
+                        Image(systemName: "metronome")
+                    }
+                }
+                Image(systemName: "chevron.down")
+                    .font(.footnote.weight(.bold))
+                    .rotationEffect(.degrees(playerControlsExpanded ? 180 : 0))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 14)
+            .frame(height: 22)
+            .background(Capsule().fill(Color.accentColor))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(playerControlsExpanded ? "Hide loop, speed and metronome"
+                                                   : "Show loop, speed and metronome")
     }
 
     // MARK: - Loop (A–B) and speed
@@ -1334,8 +1585,6 @@ struct ContentView: View {
                              nudge: { engine.nudgeLoopEnd(by: $0) })
                 .disabled(engine.loopStart == nil)
 
-            Spacer(minLength: 0)
-
             Button {
                 engine.setLoopEnabled(!engine.isLoopEnabled)
             } label: {
@@ -1346,17 +1595,23 @@ struct ContentView: View {
             .disabled(!engine.hasLoopRegion)
             .accessibilityLabel(engine.isLoopEnabled ? "Loop on" : "Loop off")
 
-            if engine.loopStart != nil {
-                Button {
-                    engine.clearLoop()
-                } label: {
-                    Image(systemName: "xmark.circle")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityLabel("Clear loop")
+            // Always in the layout (just invisible without A), so setting A
+            // doesn't add width and shift the row.
+            Button {
+                engine.clearLoop()
+            } label: {
+                Image(systemName: "xmark.circle")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.secondary)
             }
+            .opacity(engine.loopStart == nil ? 0 : 1)
+            .disabled(engine.loopStart == nil)
+            .accessibilityHidden(engine.loopStart == nil)
+            .accessibilityLabel("Clear loop")
         }
+        // The A/B capsules are flexible (see loopPointControl): the row always
+        // fits the screen width instead of pushing the whole player wider.
+        .frame(maxWidth: .infinity)
         .buttonStyle(.plain)
         .sensoryFeedback(.warning, trigger: loopRejectCount)
     }
@@ -1386,35 +1641,46 @@ struct ContentView: View {
                                   set: @escaping () -> Void,
                                   nudge: @escaping (TimeInterval) -> Void) -> some View {
         HStack(spacing: 0) {
-            Button {
-                nudge(-0.1)
-            } label: {
-                Image(systemName: "minus").frame(width: 24, height: 30)
-            }
-            .disabled(time == nil)
-            .accessibilityLabel("Move \(name) earlier")
+            nudgeButton("minus", label: "Move \(name) earlier") { nudge(-0.1) }
+                .disabled(time == nil)
 
             Button {
                 set()
             } label: {
                 Text(time.map { "\(name) \(preciseTimeString($0))" } ?? "Set \(name)")
                     .font(.footnote.monospacedDigit().weight(.semibold))
-                    .frame(minWidth: 62)
-                    .frame(height: 30)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    // Flexible width (the two capsules share what the row has
+                    // left): a fixed/minimum width let "A 0:12.3" overflow the
+                    // screen, and SwiftUI then stretched the whole player wider
+                    // than the display. Long times shrink instead.
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
             }
             .accessibilityHint("Sets \(name) at the current position")
 
-            Button {
-                nudge(0.1)
-            } label: {
-                Image(systemName: "plus").frame(width: 24, height: 30)
-            }
-            .disabled(time == nil)
-            .accessibilityLabel("Move \(name) later")
+            nudgeButton("plus", label: "Move \(name) later") { nudge(0.1) }
+                .disabled(time == nil)
         }
         .font(.footnote.weight(.semibold))
         .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity)
         .background(Capsule().fill(Color.secondary.opacity(0.15)))
+    }
+
+    /// −/+ beside a loop point.
+    private func nudgeButton(_ systemName: String, label: String,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .frame(width: 28, height: 34)
+                // Without this only the glyph's own pixels take the tap — a thin
+                // "−" is a ~10×2 pt target, which is why minus "didn't work".
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
     }
 
     /// Playback speed, pitch preserved. Tap the percentage to reset to 100%.
@@ -1446,20 +1712,29 @@ struct ContentView: View {
         }
     }
 
-    /// Save the current song's speed and tempo (see PracticeStore). The A–B loop
-    /// is deliberately not saved: it's made fresh every time a song is opened,
-    /// so a loop never carries into playlist playback.
+    /// Save the current song's speed, tempo and A–B loop (see PracticeStore).
+    /// Opened from a playlist (`persistLoop == false`) the stored loop is kept
+    /// as is — the loop on screen there isn't the song's practice loop.
     private func savePractice() {
         guard let id = nowPlayingID else { return }
-        PracticeStore.save(PracticeSettings(rate: engine.rate,
-                                            detectedBPM: detectedBPM,
-                                            bpm: songBPM,
-                                            tempoVersion: tempoVersion),
-                           songID: id)
+        var settings = PracticeSettings(rate: engine.rate,
+                                        detectedBPM: detectedBPM,
+                                        bpm: songBPM,
+                                        tempoVersion: tempoVersion)
+        if persistLoop {
+            settings.abLoop = engine.loopStart.map {
+                .init(start: $0, end: engine.loopEnd,
+                      enabled: engine.isLoopEnabled ? true : nil)
+            }
+        } else {
+            settings.abLoop = storedLoop
+        }
+        PracticeStore.save(settings, songID: id)
     }
 
-    /// Restore the song's saved speed (the loop always starts empty — `engine.load`
-    /// clears it). Call after `engine.load` and setting `nowPlayingID`.
+    /// Restore the song's saved speed, and its A–B loop unless it was opened from
+    /// a playlist (`engine.load` cleared the loop, so there it starts empty).
+    /// Call after `engine.load` and setting `nowPlayingID`.
     /// The metronome goes to the song's tempo: the user's choice for this song,
     /// else the detected one — detected now in the background if not cached yet.
     private func restorePractice(stems songStems: [StemKind: URL]) {
@@ -1469,6 +1744,11 @@ struct ContentView: View {
         loadWaveform(songID: id, stems: songStems)
         let saved = PracticeStore.load(songID: id)
         engine.setRate(saved.rate ?? 1)
+        storedLoop = saved.abLoop
+        if persistLoop, let loop = saved.abLoop {
+            engine.restoreLoop(start: loop.start, end: loop.end,
+                               enabled: loop.enabled ?? false)
+        }
 
         detectedBPM = saved.detectedBPM
         songBPM = saved.bpm
@@ -1643,6 +1923,9 @@ struct ContentView: View {
             StemRow(stem: stem) {
                 engine.applyMixToAllTracks()
             }
+            // The plain list draws a line above the first row, right under the
+            // header's Divider — hide it so there's only one.
+            .listRowSeparator(stem.id == stems.first?.id ? .hidden : .automatic, edges: .top)
         }
         .listStyle(.plain)
         .scrollIndicators(.hidden)
@@ -1662,17 +1945,19 @@ struct ContentView: View {
                 autoAdvance = false
                 if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
                 try engine.load(stems: stems)
+                persistLoop = true
                 nowPlayingTitle = local.deletingPathExtension().lastPathComponent
                 // Song key = the name of the folder containing the stems (content hash).
                 nowPlayingID = map.values.first?.deletingLastPathComponent().lastPathComponent
-                restorePractice(stems: map)
                 library = StemCache.library()   // the new song is now in the cache
+                // Now Playing before restorePractice (see openCached).
                 if let cached = library.first(where: { $0.id == nowPlayingID }) {
                     engine.setNowPlaying(title: cached.title, artist: cached.artist,
                                          artworkURL: cached.artworkURL)
                 } else {
                     engine.setNowPlaying(title: nowPlayingTitle ?? "Mazut")
                 }
+                restorePractice(stems: map)
             } catch is CancellationError {
                 // The user cancelled — no error, just return to song selection.
             } catch {

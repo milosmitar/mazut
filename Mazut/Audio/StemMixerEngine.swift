@@ -48,6 +48,13 @@ final class StemMixerEngine {
     var onRemoteNext: (() -> Void)?
     var onRemotePrevious: (() -> Void)?
 
+    /// Called after the user changes the A–B loop (set/nudge/toggle/clear, timeline
+    /// drag, a seek past B that turns it off) — used to persist it. Not called on
+    /// `load`/`unload` or `restoreLoop`. Nudges are debounced (`nudgeSettle`); a
+    /// pending one is delivered before `load`/`unload` clears the loop.
+    var onLoopEdited: (() -> Void)?
+    private var pendingLoopSave: DispatchWorkItem?
+
     // MARK: - Loop (A–B) and speed
 
     /// Loop boundaries in seconds (nil = not set).
@@ -207,11 +214,22 @@ final class StemMixerEngine {
 
     func play() {
         guard isLoaded, !isPlaying else { return }
+        // Timing of the blocking parts (session activation, engine start), to pin
+        // down slow resumes after returning from another app. Console: subsystem
+        // com.tarmi.Mazut, category "transport".
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let wasRunning = engine.isRunning
         do {
             configureSession()
+            let t1 = CFAbsoluteTimeGetCurrent()
             if !engine.isRunning { try engine.start() }
+            let t2 = CFAbsoluteTimeGetCurrent()
+            Self.transportLog.info("""
+                play: session \(Int((t1 - t0) * 1000)) ms, engine start \(Int((t2 - t1) * 1000)) ms \
+                (was running: \(wasRunning)), route: \(self.currentRouteDescription, privacy: .public)
+                """)
         } catch {
-            print("Engine start error: \(error)")
+            Self.transportLog.error("Engine start error: \(String(describing: error), privacy: .public)")
             return
         }
 
@@ -262,10 +280,13 @@ final class StemMixerEngine {
     func seek(to time: TimeInterval, exitsLoop: Bool = true) {
         let clamped = max(0, min(time, duration))
         let target = frame(clamped)
+        var turnedLoopOff = false
         if exitsLoop, loopActive, let loop = loopFrames, target >= loop.end {
             isLoopEnabled = false
+            turnedLoopOff = true
         }
         restart(at: target)
+        if turnedLoopOff { notifyLoopEdited() }
     }
 
     /// Scrubber released at `time`: only if it ended past B does the loop turn
@@ -310,6 +331,7 @@ final class StemMixerEngine {
             isLoopEnabled = false
         }
         loopChanged()
+        notifyLoopEdited()
     }
 
     /// Set B at `time` and switch the loop on (jumps back to A when playing
@@ -323,6 +345,7 @@ final class StemMixerEngine {
         loopEnd = b
         isLoopEnabled = true
         loopChanged()
+        notifyLoopEdited()
         return true
     }
 
@@ -338,6 +361,7 @@ final class StemMixerEngine {
         loopEnd = b
         isLoopEnabled = enabled
         loopChanged()
+        notifyLoopEdited()
         return true
     }
 
@@ -348,6 +372,7 @@ final class StemMixerEngine {
         if let b = loopEnd { new = min(new, b - Self.minLoopLength) }
         loopStart = max(0, new)
         loopChanged(deferred: true)
+        notifyLoopEdited(debounced: true)
     }
 
     func nudgeLoopEnd(by delta: TimeInterval) {
@@ -356,12 +381,14 @@ final class StemMixerEngine {
         if let a = loopStart { new = max(new, a + Self.minLoopLength) }
         loopEnd = min(duration, new)
         loopChanged(deferred: true)
+        notifyLoopEdited(debounced: true)
     }
 
     func setLoopEnabled(_ on: Bool) {
         guard on != isLoopEnabled else { return }
         isLoopEnabled = on && hasLoopRegion
         loopChanged()
+        notifyLoopEdited()
     }
 
     func clearLoop() {
@@ -369,6 +396,26 @@ final class StemMixerEngine {
         loopEnd = nil
         isLoopEnabled = false
         loopChanged()
+        notifyLoopEdited()
+    }
+
+    /// Put back a saved loop right after `load` (no `onLoopEdited`); an enabled one
+    /// also moves the playhead to A. Invalid or
+    /// out-of-range values are dropped; B without A is ignored.
+    func restoreLoop(start: TimeInterval?, end: TimeInterval?, enabled: Bool) {
+        guard let start, start >= 0, start < duration else { return }
+        loopStart = start
+        if let end, end <= duration, end - start >= Self.minLoopLength - 0.0001 {
+            loopEnd = end
+            isLoopEnabled = enabled
+        }
+        // An active saved loop: start right at A (instead of playing the song's
+        // intro up to B first). Turning the loop off then just plays on from A.
+        if let loop = loopFrames, loopActive {
+            restart(at: loop.start)
+        } else {
+            loopChanged()
+        }
     }
 
     /// Playback speed (clamped to `rateRange`); pitch is preserved.
@@ -408,7 +455,33 @@ final class StemMixerEngine {
         }
     }
 
+    /// Report a user loop edit. `debounced` (nudges): a burst of taps is reported
+    /// once, `nudgeSettle` after the last one — not a file write per tap.
+    private func notifyLoopEdited(debounced: Bool = false) {
+        pendingLoopSave?.cancel()
+        pendingLoopSave = nil
+        guard debounced else { onLoopEdited?(); return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingLoopSave = nil
+            self?.onLoopEdited?()
+        }
+        pendingLoopSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nudgeSettle, execute: work)
+    }
+
+    /// Deliver a debounced loop edit that's still waiting, right away (no-op if
+    /// none). Called on song change and when the app leaves the foreground.
+    func flushPendingLoopSave() {
+        guard let pending = pendingLoopSave else { return }
+        pending.cancel()
+        pendingLoopSave = nil
+        onLoopEdited?()
+    }
+
     private func resetLoopAndRate() {
+        // A debounced nudge still waiting: deliver it while the loop (and the
+        // caller's current song) still belong to the song being replaced.
+        flushPendingLoopSave()
         pendingLoopRestart?.cancel()
         pendingLoopRestart = nil
         loopStart = nil
@@ -598,6 +671,17 @@ final class StemMixerEngine {
     private func stopDisplayTimer() {
         displayTimer?.invalidate()
         displayTimer = nil
+    }
+
+    private static let transportLog = Logger(subsystem: "com.tarmi.Mazut", category: "transport")
+
+    private var currentRouteDescription: String {
+        #if os(iOS)
+        AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { "\($0.portType.rawValue)" }.joined(separator: ",")
+        #else
+        "mac"
+        #endif
     }
 
     private func configureSession() {

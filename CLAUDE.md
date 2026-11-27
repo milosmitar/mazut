@@ -73,8 +73,11 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    player's completion); players start together by host time (`play(at: hostTime)`);
    `currentFrame()` folds elapsed frames back into the loop. Never build start times from
    **`outputNode` sample time** — it diverges from the players' timeline once speed ≠ 100 %. Speed
-   persists per song in `<hash>/practice.json` (`PracticeStore`); the A–B loop is
-   deliberately **not** saved (fresh on every open, so it never leaks into playlist playback). The
+   and the A–B loop persist per song in `<hash>/practice.json` (`PracticeStore`). The loop
+   (`abLoop`) is restored — an enabled one jumps to A — only when the user picked the song
+   (library tap, next/previous in the library, fresh separation). Playlist playback and songs
+   the app advanced to by itself (shuffle) get `persistLoop == false`: no saved loop, loop
+   edits not saved, so a practice loop never traps playback. The
    metronome follows the speed via `Metronome.tempoScale` (= `engine.rate`; `bpm` stays the
    song's original tempo). On opening a song the metronome is set to its tempo:
    `TempoDetector` (drums-stem onset autocorrelation, vDSP; run once per song in the

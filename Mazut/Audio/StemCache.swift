@@ -23,16 +23,27 @@ nonisolated struct CachedSong: Identifiable {
     let stems: [StemKind: URL]  // paths to the 6 stem files
     let size: Int64              // disk usage (bytes)
     let artworkURL: URL?         // cover.jpg if the song has embedded artwork, otherwise nil
+    /// Artist from meta.json — set by the user, or read from the file's tags at
+    /// separation time. Empty = fall back to the "Artist - Title" file name.
+    var storedArtist: String = ""
 
-    /// Artist from a name of the form "Artist - Title" (empty if there's no separator).
+    /// Stored artist if there is one, otherwise the artist from a name of the form
+    /// "Artist - Title" (empty if there's no separator either).
     var artist: String {
+        if !storedArtist.isEmpty { return storedArtist }
         guard let r = name.range(of: " - ") else { return "" }
         return String(name[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
     }
 
-    /// Title without the artist (the whole name if there's no separator).
+    /// Title without the artist (the whole name if there's no separator). With a
+    /// stored artist, the "X - " prefix is only dropped when X is that artist —
+    /// otherwise it's part of the title (e.g. "01 - Intro" tagged "Foo").
     var title: String {
         guard let r = name.range(of: " - ") else { return name }
+        if !storedArtist.isEmpty {
+            let prefix = name[..<r.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard prefix.caseInsensitiveCompare(storedArtist) == .orderedSame else { return name }
+        }
         return String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
     }
 }
@@ -132,14 +143,58 @@ nonisolated enum StemCache {
         CGImageDestinationFinalize(out)
     }
 
-    /// Write metadata (name + date) alongside the cached stems.
-    static func saveMeta(key: String, name: String) {
-        let meta: [String: String] = [
-            "name": name,
-            "date": ISO8601DateFormatter().string(from: Date()),
-        ]
+    /// Read the artist tag from the source song into meta.json (unless one is already
+    /// stored, e.g. set by the user). No tag — nothing is written.
+    static func saveArtistTag(key: String, from sourceURL: URL) async {
+        let needsScope = sourceURL.startAccessingSecurityScopedResource()
+        defer { if needsScope { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        let asset = AVURLAsset(url: sourceURL)
+        guard let metadata = try? await asset.load(.commonMetadata) else { return }
+        let items = AVMetadataItem.metadataItems(from: metadata,
+                                                 filteredByIdentifier: .commonIdentifierArtist)
+        guard let item = items.first,
+              let value = try? await item.load(.stringValue)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return }
+        updateMeta(key: key) { meta in
+            if (meta["artist"] ?? "").isEmpty { meta["artist"] = value }
+        }
+    }
+
+    /// Set (or, with an empty string, clear) the song's artist.
+    static func setArtist(key: String, artist: String) {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateMeta(key: key) { meta in
+            meta["artist"] = trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    /// Serialises every meta.json read-modify-write: the separator (background)
+    /// and `library()` (main) can touch the same file at once, and without this
+    /// the later write drops the other's key (e.g. the artist tag).
+    private static let metaLock = NSLock()
+
+    /// Read-modify-write of the song's meta.json; keys not touched by `change` are kept.
+    private static func updateMeta(key: String, _ change: (inout [String: String]) -> Void) {
+        metaLock.lock()
+        defer { metaLock.unlock() }
+        let url = directory(for: key).appendingPathComponent("meta.json")
+        var meta = (try? Data(contentsOf: url))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        change(&meta)
         if let data = try? JSONSerialization.data(withJSONObject: meta) {
-            try? data.write(to: directory(for: key).appendingPathComponent("meta.json"))
+            try? data.write(to: url)
+        }
+    }
+
+    /// Write metadata (name + date) alongside the cached stems. Merged into an
+    /// existing meta.json, so re-separating a song keeps the artist the user set.
+    static func saveMeta(key: String, name: String) {
+        let date = ISO8601DateFormatter().string(from: Date())
+        updateMeta(key: key) { meta in
+            meta["name"] = name
+            meta["date"] = date
         }
     }
 
@@ -170,15 +225,14 @@ nonisolated enum StemCache {
             var duration = meta["duration"].flatMap(TimeInterval.init) ?? 0
             if duration == 0, let any = stems[.vocals] ?? stems.values.first {
                 duration = audioDuration(of: any)
-                meta["duration"] = String(duration)
-                if let data = try? JSONSerialization.data(withJSONObject: meta) {
-                    try? data.write(to: metaURL)
-                }
+                let value = String(duration)
+                updateMeta(key: key) { $0["duration"] = value }
             }
 
             songs.append(CachedSong(id: key, name: name, date: date, duration: duration,
                                     stems: stems, size: folderSize(dir),
-                                    artworkURL: artworkURL(for: key)))
+                                    artworkURL: artworkURL(for: key),
+                                    storedArtist: meta["artist"] ?? ""))
         }
         return songs.sorted { $0.date > $1.date }
     }

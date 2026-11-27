@@ -198,6 +198,7 @@ nonisolated final class DemucsSeparator {
 
         StemCache.saveMeta(key: key, name: url.deletingPathExtension().lastPathComponent)
         await StemCache.saveArtwork(key: key, from: url)   // album art → cover.jpg (if present)
+        await StemCache.saveArtistTag(key: key, from: url) // artist tag → meta.json (if present)
         await MainActor.run { self.progress = 1 }
         return result
     }
