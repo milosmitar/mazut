@@ -8,6 +8,8 @@ conversion/.venv/
 
 # Core ML modeli (veliki binarni — regenerišu se convert skriptama)
 *.mlpackage/
+# ONNX eksporti za Android (109 MB; regenerišu se sa conversion/export_onnx.py)
+*.onnx
 
 # Generisani fixtures i audio iz slušnih testova
 conversion/fixtures/

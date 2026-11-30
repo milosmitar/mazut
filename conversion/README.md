@@ -221,6 +221,173 @@ ali aplikacija ga ne koristi.
 `onnx_check.py` poredi ovaj model sa ONNX eksportima trećih strana (kandidati za
 Android). Promenljiva `MAZUT_COREML=<putanja>` bira Core ML model za poređenje.
 
+### ✓ Faza 0 za Android: ONNX eksport istog jezgra (2026-11-27)
+
+Android nema Core ML, pa `export_onnx.py` eksportuje **isto** jezgro (`CoreWrapper`
+iz `convert_core.py`) u ONNX, sa **identičnim I/O ugovorom** — `mag` + `mix` →
+`spec_out` + `time_out`, prozor 7.8 s, T=336, N=343980. Zato Android strana može
+1:1 da preuzme sve konstante iz `DemucsDSP.swift` (`invScale` 1/64, pad/crop
+offseti, cac redosled kanala).
+
+**Sa jednim izuzetkom: `fwdScale`.** Ovde je 1/128 = 1/(2·√nFFT), gde ta dvojka
+dolazi od `vDSP_fft_zrip`, koji vraća pakovani realni FFT sa dvostrukim
+amplitudama. Port koji koristi običan kompleksni FFT (kao
+`android/core/demucs_dsp.cpp`) mora uzeti **1/64**. Prepisan 1/128 daje
+ravnomernu grešku od 6 dB na celoj spektralnoj grani.
+
+Sopstveni eksport, a ne third-party sa HuggingFace-a (`onnx_check.py`), upravo
+zbog toga: kontrolišemo dužinu prozora. `aw39` radi na 3.9 s → drugi T → sve
+DSP konstante bi se morale preračunati.
+
+**Prepreka: `MultiheadAttention`.** Za Core ML je bilo dovoljno
+`torch.backends.mha.set_fastpath_enabled(False)`. ONNX eksporter pada i na
+razloženoj verziji:
+
+```
+SymbolicValueError: Unsupported: ONNX export of transpose for tensor of unknown rank
+  ... _in_projection_packed / multi_head_attention_forward
+```
+
+`F.multi_head_attention_forward` radi packed q/k/v projekciju preko
+chunk/unsqueeze nad tenzorima kojima trace izgubi rank. Rešenje je `mha_onnx.py`:
+`ExplicitMHA` nosi iste težine, ali računa eksplicitno (linear → reshape →
+matmul → softmax → matmul), sa poznatim dimenzijama. 10 instanci u htdemucs_6s.
+Ekvivalencija se proverava pri svakom eksportu: **spec 125 dB / time 116 dB**
+(assert pada ako je < 100).
+
+**Rezultat (fp32, 109 MB):**
+
+| | spec | time | najgori stem |
+|---|---|---|---|
+| ONNX fp32 (ORT CPU) | **82.2** | **75.5** | 57.4 dB |
+| Core ML fp16 (isporučen, iOS) | 56.6 | 53.7 | — |
+
+Dakle ONNX jezgro je **kvalitetnije od onoga što iOS trenutno isporučuje**.
+Veličina je problem (109 MB fp32 vs 72 MB fp16 Core ML), ali u pravoj aplikaciji
+model ionako ne bi išao u APK — skidao bi se na prvom pokretanju.
+
+Isto potvrđuje i `onnx_check.py` (koji meri **SNR po stemu na finalnom audiju**,
+dakle drugu metriku od tabele gore — isti harness, isti segment, isti Mac):
+
+```
+  model       window   min SNR  mean SNR   ms/seg    ×RT
+  ours          7.8s     57.4      67.4      1523    5.1
+  coreml        7.8s     20.3      34.1       277   28.2
+```
+
+Uz dve ograde: `coreml` red je Mac GPU (`CPU_AND_GPU`), ne iPhone, a mlpackage u
+radnom stablu ima necommitovane izmene — nije nužno isporučeni model. `ms/seg`
+ovde ne znači ništa za telefon.
+
+**fp16 ne radi, i ne treba (još).** Obe varijante (sa i bez `ReduceMean` zaštite)
+daju **NaN na svim izlazima**. Ne pomaže blokiranje normalizacija
+(`ReduceMean`/`Sqrt`/`Div`/`Sub`/`InstanceNormalization`), trigonometrije
+pozicionog embeddinga (`Sin`/`Cos`/`Exp`/`Pow`) ni `Erf`/`Mul`/`Add` — NaN
+ostaje. Nije lokalizovano; treba per-node dump izlaza.
+
+Nije prioritet jer na **ORT CPU EP-u fp16 nije brži**: 1329 ms vs 1326 ms za
+fp32 (Mac, isti segment) — CPU kernel ionako računa u fp32. fp16 ima smisla tek
+kad u igru uđe EP koji ga zaista računa (QNN / NNAPI / GPU), i tada ga rešavati
+sa tim EP-om pri ruci. Za manji model realna opcija je ORT int8, ne fp16.
+
+Sporedni nalaz: `onnxconverter_common.float16` na ovom grafu pravi model koji se
+**ne može učitati** — graf ima `Cast(int64→float)` čvorove iz `x.std()`
+(`ReduceProd` broji elemente), a konverter prebaci potrošače u fp16 bez da
+ispravi `to` atribut Cast-a. `onnxruntime.transformers.float16` to obrađuje
+ispravno; `export_onnx.py` koristi njega.
+
+**Brzina na telefonu — još nije izmerena.** Mac brojevi ne govore ništa o
+Androidu. Za to je `android-bench/` (vidi njegov README): release APK bez UI-a
+koji meri ms/segment po compute konfiguraciji (CPU 1/4/sve niti, XNNPACK, NNAPI)
+i **uz SNR kolonu vs CPU**. SNR tu nije ukras — na iOS-u je ANE bio ~isto brz a
+davao đubre (spec −28 dB), pa isti rizik važi za NNAPI i svaki NPU/GPU EP.
+
+Kapija: < 1.5 s/segment odlično, 1.5–3 s prihvatljivo, > 3 s pada
+(pesma 3.5 min = 30 segmenata; iOS referenca ~720 ms → ~22 s).
+
+### ✗ Faza 0, merenja na telefonu: sve poluge za brzinu otpale (2026-11-27)
+
+Telefon: **Xiaomi Redmi Note 14 4G** (`24116RACCG`), MediaTek **MT6789 / Helio G99**
+(2× A76 + 6× A55, 6 nm, bez upotrebljivog NPU-a), Android 16, 7.8 GB RAM.
+Release APK, fiksni ulaz `mag.bin`/`mix.bin`, median od 3 iteracije.
+
+| konfiguracija | ms/segment | pesma 3.5 min | native RAM | ishod |
+|---|---|---|---|---|
+| CPU EP ×1 nit | 13541 | 406 s | 26 MB | |
+| CPU EP ×4 niti | 7233 | 217 s | 26 MB | |
+| **CPU EP ×8 niti** | **6669** | **200 s** | 26 MB | **najbolje** |
+| XNNPACK ×8 | 11688 | 351 s | **3347 MB** | ✗ sporiji + memorija |
+| NNAPI | 39419 | 1183 s | 26 MB | ✗ 5.9× sporiji |
+
+iOS referenca: ~720 ms → 22 s. Dakle **~9× sporije** na ovom telefonu.
+
+Niti nisu rezerva: 4→8 daje samo 8 % jer su dodatna jezgra A55.
+
+**XNNPACK** traži 3347 MB native memorije (CPU EP: 26 MB). Zato je, kad se pušta
+kao četvrta konfiguracija u istom procesu, tiho ubijao proces — bez zapisa u
+crash baferu i bez `am_kill`, pa je prva dijagnoza („nije memorija") bila
+pogrešna; pravi dokaz je sama cifra, vidljiva samo kad XNNPACK prođe sam. Zbog
+toga `android-bench/bench.sh` sada pušta **svaku konfiguraciju u svom procesu**.
+
+**int8 (`quantize_onnx_int8.py`) — kvalitet uništen:**
+
+| varijanta | najgori stem | veličina | ms/seg (Mac) |
+|---|---|---|---|
+| fp32 baseline | 57.4 dB | 109 MB | 1312 |
+| int8 dynamic (MatMul) | 14.6 dB | 59 MB | 1098 |
+| int8 static QDQ | **−27.9 dB** | 37 MB | 1043 |
+
+Brzinski dobitak je i na Macu bio samo 16–20 %, ne 2–3×. Važna razlika koja se
+lako previdi: `quantize_int8.py` (Core ML, isporučivan pre fp16) je radio
+**weight-only** kvantizaciju — težine int8, račun fp16/fp32. To daje veličinu,
+ne brzinu. Za brzinu treba kvantizovati i **aktivacije**, a to ovaj model ne
+podnosi (verovatno ista normalizacija sa ogromnim dinamičkim opsegom koja ruši i
+fp16).
+
+**Prozor 3.9 s — kvalitet uništen, i to je bila zamka:**
+
+`export_onnx.py --window 3.9` daje 485 ms/seg na Macu protiv 1312 ms za 7.8 s —
+po segmentu 2.7×, ali segmenata je 2× više → neto 1.35×. SNR tog eksporta je
+93.1 / 85.3 dB, **bolje** od 7.8 s modela (82.2 / 75.5). To zavarava: taj SNR
+meri vernost ONNX grafa PyTorch-u **na istom prozoru** i ne naplaćuje kontekst
+koji kraći prozor gubi.
+
+`onnx_check.py --song` referencu uzima od PyTorch-a na 7.8 s i tu se vidi istina
+(Judas Priest — Electric Eye, 60 s, SNR po stemu):
+
+| stem | ours (7.8 s) | ours39 (3.9 s) | coreml |
+|---|---|---|---|
+| drums | 84.0 | 15.3 | 57.3 |
+| bass | 84.4 | 18.0 | 58.5 |
+| other | 59.9 | **−9.4** | 22.7 |
+| vocals | 87.9 | 22.4 | 59.6 |
+| guitar | 84.1 | 17.9 | 57.2 |
+| piano | 58.9 | **−15.7** | 15.7 |
+
+Negativan SNR = greška glasnija od signala. htdemucs je treniran sa
+`segment = 7.8 s` i kraći prozor ne oprašta. **Prozor se ne skraćuje.**
+
+Pouka za svako buduće merenje: test pariteta na istom prozoru NE sme biti jedini
+kriterijum. Jedino poređenje sa referencom na 7.8 s nešto znači.
+
+Sporedno, iz iste tabele: naš fp32 ONNX na 7.8 s je **znatno bolji od Core ML
+modela** (piano 58.9 vs 15.7 dB, other 59.9 vs 22.7). Uz ograde — `coreml` red je
+Mac GPU, ne iPhone, a mlpackage u radnom stablu ima necommitovane izmene.
+
+### Šta je ostalo neistraženo: GPU
+
+Sve izmereno na Androidu je **CPU**. A iOS svoju brzinu dobija od **GPU-a**
+(`.cpuAndGPU`), i `README` već kaže da je tamo GPU-bound. Taj put na Androidu
+nije ni dotaknut, jer ORT Android AAR nema upotrebljiv GPU EP (NNAPI je mrtav,
+QNN je samo Qualcomm — ovo je MediaTek).
+
+Prava opcija je **drugi runtime**: LiteRT (ex TFLite) sa OpenCL/Vulkan GPU
+delegatom, ili ExecuTorch sa Vulkan backend-om. To je nova konverziona putanja
+(torch → ai-edge-torch / onnx2tf → .tflite), dakle ozbiljan posao, i na ovom
+telefonu (Mali-G57 MC2) verovatno ne bi bio dobitak. Ali to je jedina osa koja
+objašnjava razliku iOS/Android, pa je i jedina koja zaslužuje ulaganje ako 200 s
+po pesmi nije prihvatljivo.
+
 ### Preostalo / ideje za brzinu
 
 - Već GPU-bound na `.cpuAndGPU`; dalja brzina znači sam model (ANE je mrtav).

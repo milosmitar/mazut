@@ -29,7 +29,16 @@ nonisolated final class DemucsSeparator {
     private(set) var isRunning = false
 
     private let dsp = DemucsDSP()
-    private let overlap = 0.1   // 0.25 → 0.1: ~13% fewer segments, negligible boundary artifact
+    // 0.25 is the demucs default, and it is here because it was measured, not
+    // inherited. Against a converged reference (overlap 0.75) the error falls
+    // monotonically — 0.1 → 0.25 → 0.5 gains ~4 dB per step on every stem that
+    // holds real content, so 0.1 is genuinely less accurate, not merely
+    // different. Worst absolute error: 0.1 leaves −34.7 dBFS on `guitar`
+    // (signal −16.5), 0.25 leaves −38.8. An earlier comment here claimed the
+    // difference was a "negligible boundary artifact"; at −35 dBFS under a
+    // soloed stem that claim does not hold. Cost is ~19 % more segments, paid
+    // once per song because StemCache keeps the result forever.
+    private let overlap = 0.25
 
     // MARK: - Public API
 
@@ -61,8 +70,9 @@ nonisolated final class DemucsSeparator {
 
         // --- Streaming output to disk: one AVAudioFile (AAC) per stem + a sliding
         // window instead of a full `out` buffer (714 MB → ~16 MB; critical on a 4 GB device).
-        // Segments run left to right, overlap 0.1 → each sample is covered by ≤2 segments,
-        // so samples before the next segment's position are final and written immediately. ---
+        // Segments run left to right; at overlap ≤ 0.5 each sample is covered by ≤2 segments.
+        // The flush rule below holds for any overlap: segment i+1 starts at positions[i+1],
+        // so nothing before that index can still be touched. ---
         let dir = StemCache.directory(for: key)
         let writeFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                      sampleRate: Double(DemucsParams.sampleRate),

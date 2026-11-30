@@ -9,6 +9,15 @@ Models (download into --models-dir, default ~/.cache/mazut_onnx):
   aw78       demucs_htdemucs_6s_s78_fp16w_ca.onnx    (Andremi/audioweb-models)
   aw39       demucs_htdemucs_6s_s39_fp16w_ca.onnx    (same, 3.9 s window)
              mix + spec -> freq (cac) + time; STFT/ISTFT OUTSIDE (like our Strategy B).
+  ours       HTDemucs6sCore.onnx                     (our own export_onnx.py, fp32)
+  ours16     HTDemucs6sCore_fp16.onnx                (same, fp16 weights)
+  ours39     HTDemucs6sCore_w39.onnx                 (ours, 3.9 s window — needs
+             --song: only test [2] charges a short window for the context it loses,
+             because it references PyTorch at 7.8 s. Test [1] compares each model
+             against PyTorch at its OWN window, so a 3.9 s model looks great there
+             while actually separating worse.)
+             mag + mix -> spec_out + time_out; EXACTLY the Core ML contract, 7.8 s.
+             Found next to this script too, not only in --models-dir.
   coreml     ../Mazut/HTDemucs6sCore.mlpackage        (ours, .cpuAndGPU)
 
 Two tests:
@@ -39,6 +48,11 @@ ONNX_FILES = {
     "stemsplit": "htdemucs_6s_fp16weights.onnx",
     "aw78": "demucs_htdemucs_6s_s78_fp16w_ca.onnx",
     "aw39": "demucs_htdemucs_6s_s39_fp16w_ca.onnx",
+    # Our own exports (export_onnx.py) land next to this script, so they are
+    # searched in HERE as well as in --models-dir.
+    "ours": "HTDemucs6sCore.onnx",
+    "ours16": "HTDemucs6sCore_fp16.onnx",
+    "ours39": "HTDemucs6sCore_w39.onnx",
 }
 OVERLAP = 0.25
 
@@ -62,12 +76,25 @@ def make_runners(inner, models_dir, use_coreml):
 
     for name, fname in ONNX_FILES.items():
         path = os.path.join(models_dir, fname)
+        if not os.path.exists(path) and os.path.exists(os.path.join(HERE, fname)):
+            path = os.path.join(HERE, fname)
         if not os.path.exists(path):
             print(f"  (skip {name}: {path} missing)")
             continue
         sess = ort.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
-        L = sess.get_inputs()[0].shape[-1]
-        if name == "stemsplit":
+        # Window length comes from the `mix` input: our export also has `mag`,
+        # whose last dim is the frame count (336), not the sample count.
+        shapes = {i.name: i.shape for i in sess.get_inputs()}
+        L = int(shapes.get("mix", sess.get_inputs()[0].shape)[-1])
+        if name.startswith("ours"):
+            # Identical to the `coreml` runner below — same I/O contract.
+            def fn(mix, sess=sess, L=L):
+                z = inner._spec(mix)
+                feed = {"mag": inner._magnitude(z).numpy(), "mix": mix.numpy()}
+                spec, tim = sess.run(["spec_out", "time_out"], feed)
+                x = inner._ispec(inner._mask(None, torch.from_numpy(spec).float()), L)
+                return (x + torch.from_numpy(tim).float())[0]
+        elif name == "stemsplit":
             def fn(mix, sess=sess):
                 return torch.from_numpy(sess.run(["stems"], {"mix": mix.numpy()})[0][0])
         else:

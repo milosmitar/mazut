@@ -8,11 +8,16 @@ Mazut is an iOS/macOS SwiftUI app that separates a song into **6 stems** (drums,
 other, vocals, guitar, piano) **entirely on-device** by running Demucs v4 (`htdemucs_6s`)
 through Core ML. No server, no network audio.
 
-The repo has two halves:
-- `Mazut/` — the shipping app (Swift).
-- `conversion/` — Python + standalone-Swift scripts used to convert and verify the model. These are dev tooling, not part of the app build.
+The repo has four parts:
+- `Mazut/` — the shipping iOS/macOS app (Swift).
+- `conversion/` — Python + standalone-Swift scripts used to convert and verify the model. Dev tooling, not part of the app build.
+- `android/` — the in-progress Android port. Not shipping. See "Android port" below.
+- `android-bench/` — a throwaway Gradle project that measured ONNX Runtime speed on a real
+  phone. Kept only because its README records which speed levers were tried and why each
+  failed; delete it and that evidence goes with it.
 
-Note: app code, comments, and UI strings are in English (translated from Serbian in 2026-08). `conversion/` scripts and docs may still contain Serbian comments.
+Note: iOS app code, comments, and UI strings are in English (translated from Serbian in
+2026-08). `conversion/` and `android/` scripts, comments, and docs are in Serbian.
 
 ## Build & run
 
@@ -168,6 +173,214 @@ line (os_log, subsystem `com.tarmi.Mazut`) with the breakdown.
 (`DemucsDSP` STFT/ISTFT) ~50–60× (ISTFT 96 ms → ~5600 ms), making it falsely look
 CPU/ISTFT-bound. The real bottleneck is the model, so speed work means model precision, not
 the Swift DSP — which is already near the `.cpuAndGPU` ceiling.
+
+## Android port (`android/`)
+
+A **rewrite**, not a port. What transfers is the I/O contract, the DSP constants, the
+pipeline architecture, and the model weights — nothing else. Status: the native core is
+done and verified on a device; the Kotlin/platform layer is in progress.
+
+```
+android/core/          portable C++17, no dependencies
+  demucs_dsp.{h,cpp}   STFT/ISTFT            ≙ DemucsDSP.swift
+  pipeline.{h,cpp}     segmentation, overlap-add, sliding window
+                                             ≙ DemucsSeparator.separate(url:)
+  ort_inference.{h,cpp}  Inference over the ONNX Runtime C++ API
+  *_test.cpp           host + on-device verification
+  ./test.sh            host tests
+  ./test_device.sh     cross-compile (NDK), push, run all three on the phone
+  ./fetch_onnxruntime.sh   extracts ORT headers + arm64 .so from the Maven AAR
+                           (version comes from app/build.gradle.kts, not a second constant)
+
+android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 cache, JNI
+  SeparationService   foreground service (dataSync) + partial wake lock
+  SeparationBus       separation state, held outside the Activity
+  StemPlayer          6-stem synchronized playback   ≙ StemMixerEngine
+  SongLibrary         meta.json per song → the library list ≙ StemCache.library()
+  Waveform            waveform-v1.bin (RMS, 1 byte/bucket) ≙ Waveform.swift
+  ui/                 Compose screens, design mirrored from iOS ContentView.swift:
+                      Theme (mazut_red #A00500 + the same wallpaper), StemKind,
+                      LibraryScreen (song list), PlayerScreen (timeline + 6 faders)
+  MainActivity        the two screens, the queue, and the adb switches
+  ./run.sh            build + install + push the model + launch + follow the log
+```
+
+Separation runs in `SeparationService`, not in the Activity: it takes ~5 minutes and
+Android may kill the process once the app leaves the foreground. `SeparationBus` holds the
+state so a destroyed/recreated Activity (rotation, memory pressure) neither loses progress
+nor starts a second run. This is the Android counterpart of the iOS `UIBackgroundModes`
+entry.
+
+The dev harness runs a whole separation from `adb`, with no screen interaction:
+```bash
+adb push song.mp3 /sdcard/Android/data/com.tarmi.mazut/files/
+adb shell am start -n com.tarmi.mazut/.MainActivity --es file song.mp3 \
+  --ez fresh true      # clear this song's cache first (adb shell pm clear is
+                       # refused on HyperOS: SecurityException CLEAR_APP_USER_DATA)
+  --ez wav true        # write WAV instead of AAC (no encoder — diagnostics)
+  --ez export true     # copy the stems where adb pull can reach them
+```
+
+The model is a separate ONNX export of the **same** core: `conversion/export_onnx.py`
+(plus `mha_onnx.py`, needed because the ONNX exporter chokes on
+`F.multi_head_attention_forward`). It is fp32 and **better** than the shipped Core ML fp16
+(worst channel 51.2 dB vs Core ML's 22.7/15.7 dB on two stems of a real song).
+`*.onnx` is gitignored — 109 MB, regenerate it.
+
+Verified end to end on a real song (Redmi Note 14 4G / Helio G99, Release): a 219 s song
+takes **347 s** at `overlap = 0.25` (38 segments, ~1.6× realtime; iOS: ~26 s), and the six
+stems land at **38.8–65.8 dB** vs PyTorch at the same settings — better than the Core ML
+fp16 model iOS ships today (56.6/53.7 overall, 22.7/15.7 dB on two stems of the same song).
+
+Per-segment breakdown (`profil:` in logcat, the `profil/segment` equivalent):
+inference ~7800 ms (89 %), DSP ~1000 ms (10 %), stem writing ~80 ms (1 %). Cold start costs
+~1.9 s once per process (paging 109 MB of weights) — not per segment.
+
+**Debug and Release are equally fast here — unlike on iOS.** Measured on the same song:
+Debug 316 s (inference 7452 ms/segment, DSP 800 ms), Release 334–344 s (7810–7979 ms,
+~1000 ms). Debug came out *faster*, which can only be thermal (the phone had been idle for
+hours), and that is itself the point: the build type is not a factor here. Three structural
+reasons — 88 % of the time is inside ORT's prebuilt `.so` (identical in both), `cppFlags`
+sets `-O2` in `defaultConfig` so **Debug has no `-O0`** (verified in
+`compile_commands.json`), and the Kotlin layer is ~1 % and JIT-compiled by ART either way.
+So the iOS rule ("never profile in Debug", where Swift `-Onone` inflates the DSP 50–60×)
+does **not** carry over: profiling an Android Debug build from Android Studio is fine.
+Keep `-O2` in `defaultConfig`, though — move it under `release` and this stops being true.
+
+**Per-segment inference varies ±11 % between runs** (7810–8722 ms measured across four
+runs of the same song, thermal), so wall-clock comparisons of two settings need more than
+one run each. Projecting a change from segment count alone overestimated the `overlap`
+switch by 36 s.
+
+### Playback (`StemPlayer`)
+One thread reads block N from all six files and mixes them immediately into a single
+`AudioTrack`. Six independent players (`AudioTrack` or ExoPlayer) have six clocks and drift
+apart — audible when the same bar comes from six sources. iOS gets sync from a shared host
+time in `StemMixerEngine`; Android has no equivalent, so mixing in our own code is the only
+reliable route, and it makes sample-exact sync true by construction.
+
+**Oboe/AAudio are not needed here.** They solve *latency*, and there is no live input — just
+playback. `AudioTrack` in blocking-write mode supplies both the clock and backpressure.
+Oboe only becomes necessary for the metronome and timing coach.
+
+State: volume/mute/solo live on the UI thread and are published as one new array
+(copy-on-write) that the audio thread reads as a snapshot — no locks, and no field crossing
+the thread boundary unguarded.
+
+Verified on device via `--ez selftest true` (solo, mute, volume, seek, each visible in the
+`MazutPlayer` log line that prints position, peak and gains).
+
+Not in this version: playlists, A–B loop, speed, metronome, background
+playback/MediaSession, and cancelling a running separation (iOS has that button).
+
+### Screens (`android/app/.../ui/`)
+The library list and the player are drawn to match iOS — same red, same wallpaper
+image, same stem order/colours, same row layout, same timeline (ruler + waveform +
+playhead). What makes that possible on the list screen is `meta.json` next to the
+stems (name, date, duration, artist) plus `cover.jpg`: the cache key is a content
+hash, so without that file a song has no name. It is written on separation **and on
+a cache hit** (`onlyIfMissing = true`) — that hit is the only moment the source
+file's name is visible again, and it is how songs separated before this existed get
+a name instead of a short hash. The waveform is computed at separation time from the
+already-decoded source; for older caches it is built once in the background from the
+six stems, decoded **one at a time** with energy summed per bucket, so the whole mix
+is never in memory.
+
+### Android-specific traps (do not regress)
+- **Never call `MediaCodec.start()` after `flush()` in synchronous mode.** That rule is for
+  the *asynchronous* mode; in synchronous mode `flush()` leaves the codec Running and
+  `start()` throws `IllegalStateException`, killing the player thread on the first seek.
+- **Clamp the mix to ±1.0.** Not a precaution: AAC decoding overshoots (measured: vocals
+  1.033, guitar 1.025) and the sum of six stems far more, so full volume clips without it.
+- **Separation's resident footprint is ~2.4 GB native / 4.4 GB PSS** on a 4 GB phone, with
+  ~700 MB swapped (peaks at 3.7 GB, then settles). It is bounded, not a leak, but it is
+  close to the edge and is the likely source of the ±11 % per-segment variance. Untested
+  lever: `threads()` returns 8 while 4→8 was measured to buy only 8 % speed, and the ORT
+  arena grows per thread.
+- **The adb harness cannot tap the screen** (`INJECT_EVENTS` refused), so UI-driven features
+  need a switch: `--ez play true` auto-plays, `--ez selftest true` walks solo/mute/volume/seek.
+  Adding a feature without one means it cannot be verified from here. It also cannot unlock
+  the phone, so screenshots need the screen unlocked by hand; `adb shell svc power stayon usb`
+  does wake it and keep it awake (that one is allowed), but the keyguard stays up.
+- **`StemKind`'s display order is not the model's order.** The enum lists stems as iOS shows
+  them (vocals, drums, bass, guitar, piano, other); its `model` field carries the index into
+  the network's output (drums, bass, other, vocals, guitar, piano). Sorting the enum "to tidy
+  it up" moves channels, and nothing crashes — the vocals just end up on the drums fader.
+- **UI icons are hand-written vector drawables** (`res/drawable/ic_*.xml`), deliberately not
+  `material-icons-extended`: that set is the single largest dex addition available here and
+  twenty glyphs were needed. They can be checked without a phone by converting the `pathData`
+  to SVG and rendering with `qlmanage -t`.
+- **The pipeline is sequential, deliberately.** Do NOT copy the iOS GPU/CPU pipelining:
+  on Android inference runs on the CPU, so overlapping DSP would steal the same cores.
+- **Keep the CPU EP with all cores.** Measured, not assumed: XNNPACK is 1.75× slower and
+  wants 3.3 GB; NNAPI is 5.9× slower. int8 and a 3.9 s window both destroyed quality for
+  no speed gain. The GPU path was assessed and rejected. See `conversion/README.md` before
+  adding any EP.
+- **DSP optimization is not where the time is.** The hand-written radix-2 FFT is 6× slower
+  than vDSP, but that is 11 % next to inference. NEON or pffft would save ~10 s out of 223.
+- **`OrtInference::open()` validates names, shapes and dtypes and fails loudly.** Keep it:
+  Core ML silently returned a channel-stride of 343984 on iOS, and an fp16 output crashed
+  the Swift reader.
+- **Benchmark only after a warmup pass.** The first inference reads 109 MB of weights off
+  disk; measuring it gives 8700 ms instead of 6700 and a 285 s estimate instead of 223.
+- **An input one segment long is not one pipeline segment.** The stride is shorter than the
+  segment (at `overlap = 0.25`, 257985), so 343980 samples produce **two** segments. Fixture tests that inject
+  position-independent model output must set `overlap = 0`.
+- **A twiddle sign error shows up as exactly −6.0 dB on half the cac channels** (real parts
+  stay fine because `cos` is even). See `android/core/README.md`.
+- **Never verify stems against a reference built with a different `overlap`.** The model's
+  output for a given instant depends on where it sits in the 7.8 s window, so a different
+  stride is a different answer. `onnx_check.py`, `DemucsSeparator.swift` and
+  `android/core/pipeline.h` now all use **0.25** — keep them equal. When the apps were on
+  0.1 and the reference on 0.25, the comparison reported drums 15.7 dB, other 4.4 dB and
+  piano −0.4 dB for a pipeline actually at 53.9/54.9/36.5 dB, and three innocent culprits
+  (the Kotlin conversion, the AAC encoder, the decoder) were blamed before the instrument
+  was questioned.
+- **AAC adds ~2048 samples (46 ms) of encoder delay.** All six stems get the same delay, so
+  they stay aligned with each other and mixing is correct — but they are shifted against the
+  original. The WAV path (`WavStemWriter`, `--ez wav true`) has zero delay, which is how the
+  encoder was separated from everything else.
+- **The partial wake lock is mandatory, not belt-and-braces.** A foreground service exempts
+  the app from Doze but does **not** keep the CPU awake once the screen goes off — without
+  `PowerManager.PARTIAL_WAKE_LOCK` separation stalls on screen-off. Verified by forcing deep
+  Doze (below), 58/58 polls at `deep=IDLE`, separation finished in 339 s.
+- **How to test background survival on HyperOS.** `adb shell input keyevent KEYCODE_POWER`
+  (`INJECT_EVENTS`) and `settings put system screen_off_timeout` (`WRITE_SETTINGS`) are both
+  refused, so the screen cannot be turned off from adb. Force Doze instead — a *stronger*
+  test, since deep Doze is the state the foreground service exists to survive:
+  ```bash
+  adb shell dumpsys battery unplug && adb shell dumpsys deviceidle force-idle
+  adb shell dumpsys deviceidle get deep        # must print IDLE while the run proceeds
+  adb shell dumpsys deviceidle unforce && adb shell dumpsys battery reset   # always restore
+  ```
+  Four adb operations are blocked on this ROM: `install -g`, `pm clear`, `input keyevent`
+  and `settings put`. Each one cost a debug cycle; work around them, don't fight them.
+- **Stem writing must stay off the pipeline thread.** It was 179 s of 454 s (40 %) when the
+  six AAC encoders were fed synchronously, stem after stem — not from arithmetic (the
+  float→int16 conversion was 4 %) and not from waiting for the encoder (0 misses), but from
+  ~113k binder IPC round trips to `media.swcodec`. One thread per stem plus
+  `KEY_MAX_INPUT_SIZE = 64 KB` (15.9× fewer buffers) took it to 3 s.
+
+### Why `overlap = 0.25`
+Measured against a converged reference (overlap 0.75), not inherited from demucs. The error
+falls monotonically with overlap — 0.1 → 0.25 → 0.5 gains ~4 dB per step on every stem with
+real content — so 0.1 is genuinely **less accurate**, not merely different. Absolute error
+at 0.1 reaches −34.7 dBFS on `guitar` (signal −16.5 dBFS), which is not safely inaudible
+under a soloed stem; the comment that once called it a "negligible boundary artifact" was
+wrong. Folding the error over the stride confirms it concentrates in the first ~15 % of each
+stride, where the segments join (≈18 dB above the quietest part of the cycle).
+
+Cost is ~19 % more segments: measured on Android as 322 → **347 s** (less than the 19 %
+projection, because per-segment time varies ±11 % between runs); iOS is an estimate of
+22 → ~26 s, not measured. Paid once per song, because both caches keep stems forever. Caches are keyed by source-file hash only, so songs
+separated before this change keep their old stems until that song's cache is cleared; each
+song stays internally consistent, so mixing eras in one library is harmless.
+
+`piano` is the exception and it is **not** an overlap problem: on the test song its content
+sits at −55.3 dBFS and the error sits at −55.4, unchanged across every setting (0.25 is even
+marginally worse). The song has essentially no piano, so the model emits position-dependent
+noise at the level of the "signal" — which is why its SNR looks catastrophic (−0.4 dB) while
+being inaudible. Do not chase `piano` SNR on a song that has no piano.
 
 ## Regenerating the model (`conversion/`)
 
