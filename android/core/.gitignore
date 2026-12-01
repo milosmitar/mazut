@@ -1,0 +1,6 @@
+# Prevedeni host testovi — masinski specificni, prave se sa ./test.sh
+*_test
+build/
+*.o
+third_party/
+build-android/

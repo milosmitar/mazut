@@ -783,7 +783,15 @@ final class LearningSync {
 nonisolated enum YouTube {
 
     /// Extract the video ID from any common YouTube URL shape, or a bare ID.
+    /// An empty ID (`watch?v=&list=…`) is not a link: it would save a clip that
+    /// opens an empty page.
     static func videoID(from text: String) -> String? {
+        guard let id = parseVideoID(from: text)?.trimmingCharacters(in: .whitespaces),
+              !id.isEmpty else { return nil }
+        return id
+    }
+
+    private static func parseVideoID(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 

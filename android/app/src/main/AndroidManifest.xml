@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Razdvajanje traje ~5 minuta, pa mora u foreground servis: inace Android
+         ubije proces kad aplikacija nije u prvom planu i rad propadne. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- WAKE_LOCK je obavezan, ne dodatna mera: foreground servis izuzima app
+         od Doze-a, ali ne drzi CPU budnim kad se ekran ugasi. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Od API 33 bez ovoga servis radi ali se notifikacija ne vidi. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Mikrofon samo za vezbu "Find the Note" u tabu Learning (detekcija visine);
+         trazi se tek na njenom Start-u, ne pri pokretanju. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Nema dozvola za fajlove: pesma dolazi kroz ACTION_OPEN_DOCUMENT (SAF daje pristup
+         bez READ_EXTERNAL_STORAGE), a model se cita iz privatnog foldera app-a. -->
+    <application
+        android:label="Mazut"
+        android:allowBackup="false"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Mazut">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".SeparationService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

@@ -16,8 +16,13 @@ The repo has four parts:
   phone. Kept only because its README records which speed levers were tried and why each
   failed; delete it and that evidence goes with it.
 
-Note: iOS app code, comments, and UI strings are in English (translated from Serbian in
-2026-08). `conversion/` and `android/` scripts, comments, and docs are in Serbian.
+Note on language: everything the **user** sees is English on both platforms — iOS app code,
+comments and UI strings (translated from Serbian in 2026-08), and on Android the screen text,
+notifications and every error message that can reach the UI, including the ones that come up
+from the native layer (`ort_inference.cpp`, `jni_separator.cpp`). Everything a **developer**
+sees stays Serbian: `conversion/` and `android/` comments, docs, log lines and the adb test
+scripts. Android has no `strings.xml` — like iOS it ships one language, so the text sits in
+the Compose code.
 
 ## Build & run
 
@@ -195,14 +200,26 @@ android/core/          portable C++17, no dependencies
 android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 cache, JNI
   SeparationService   foreground service (dataSync) + partial wake lock
   SeparationBus       separation state, held outside the Activity
-  StemPlayer          6-stem synchronized playback   ≙ StemMixerEngine
+  StemPlayer          6-stem synchronized playback, speed, A–B loop ≙ StemMixerEngine
+  Practice            practice.json + PracticeSession   ≙ PracticeSettings + ContentView
+  TempoDetector       song BPM from the drums stem      ≙ TempoDetector.swift
   SongLibrary         meta.json per song → the library list ≙ StemCache.library()
   Waveform            waveform-v1.bin (RMS, 1 byte/bucket) ≙ Waveform.swift
+  Playlists           playlists.json, same schema as iOS Playlist.swift
+  Metronome           click / drum grooves, ported from Metronome.swift (no timing check)
+  Learning            MazutLearning/folders.json, same schema as iOS LearningStore
+  learning/           the drills' theory + mic: Chords, Scales (+ KeyTheory), MusicTheory,
+                      Tuner (AudioRecord + YIN), NoteTrainer   ≙ Mazut/Learning/*.swift
   ui/                 Compose screens, design mirrored from iOS ContentView.swift:
                       Theme (mazut_red #A00500 + the same wallpaper), StemKind,
-                      LibraryScreen (song list), PlayerScreen (timeline + 6 faders)
-  MainActivity        the two screens, the queue, and the adb switches
+                      Controls (tab header, M3 bottom bar, segmented, slider),
+                      LibraryScreen (song list), PlaylistsScreen, MetronomeScreen,
+                      AddToPlaylistSheet, PlayerScreen (timeline + 6 faders),
+                      LearningScreen (folders + YouTube links), LearningKit,
+                      ChordsScreen, CircleOfFifthsScreen, ScalesScreen, NoteTrainerScreen
+  MainActivity        four tabs, the player over them, the queue, the adb switches
   ./run.sh            build + install + push the model + launch + follow the log
+  src/androidTest/    Compose UI tests (timeline gestures) — see "Playback"
 ```
 
 Separation runs in `SeparationService`, not in the Activity: it takes ~5 minutes and
@@ -211,7 +228,12 @@ state so a destroyed/recreated Activity (rotation, memory pressure) neither lose
 nor starts a second run. This is the Android counterpart of the iOS `UIBackgroundModes`
 entry.
 
-The dev harness runs a whole separation from `adb`, with no screen interaction:
+The dev harness runs a whole separation from `adb`, with no screen interaction. **All adb
+switches work only in a debuggable build** (`./gradlew :app:installDebug`; `MainActivity`
+checks `FLAG_DEBUGGABLE`): the activity is exported, so in release any installed app could
+otherwise wipe a song's cache (`fresh`) and start a 5-minute separation. Debug is not slower
+here (see below). `adb install -r` kills the running app — check that nobody is separating
+on the phone first (`adb shell pidof com.tarmi.mazut`), it once cut a user's run short:
 ```bash
 adb push song.mp3 /sdcard/Android/data/com.tarmi.mazut/files/
 adb shell am start -n com.tarmi.mazut/.MainActivity --es file song.mp3 \
@@ -236,6 +258,14 @@ Per-segment breakdown (`profil:` in logcat, the `profil/segment` equivalent):
 inference ~7800 ms (89 %), DSP ~1000 ms (10 %), stem writing ~80 ms (1 %). Cold start costs
 ~1.9 s once per process (paging 109 MB of weights) — not per segment.
 
+Second device (Xiaomi 24129PN74G / Snapdragon 8 Elite SM8750, 12 GB, Release, same song,
+same settings, 8 threads, 2026-12-01): **95 s and 101 s** over two back-to-back fresh runs
+(~2.2× realtime, ~3.5× faster than the G99). Per segment: inference **2075 ms** in both runs
+(87 % / 82 %), DSP 287 / 424 ms, stem writing 27 ms. No throttling after both runs (thermal
+status 0, CPU ~43 °C), so on this phone the spread between runs came from DSP, not inference.
+Stem quality was not re-checked here: same model and code, not measured on this device.
+The thread count was not tuned for its 2 big + 6 smaller cores.
+
 **Debug and Release are equally fast here — unlike on iOS.** Measured on the same song:
 Debug 316 s (inference 7452 ms/segment, DSP 800 ms), Release 334–344 s (7810–7979 ms,
 ~1000 ms). Debug came out *faster*, which can only be thermal (the phone had been idle for
@@ -244,7 +274,12 @@ reasons — 88 % of the time is inside ORT's prebuilt `.so` (identical in both),
 sets `-O2` in `defaultConfig` so **Debug has no `-O0`** (verified in
 `compile_commands.json`), and the Kotlin layer is ~1 % and JIT-compiled by ART either way.
 So the iOS rule ("never profile in Debug", where Swift `-Onone` inflates the DSP 50–60×)
-does **not** carry over: profiling an Android Debug build from Android Studio is fine.
+does **not** carry over **for separation**: profiling it in a Debug build is fine. It does
+**not** hold for playback, which is Kotlin on real-time threads: the same start-of-playback
+test gave 0–3 underruns over four Debug runs and 0 over five Release runs (`prekidi` in the
+`MazutPlayer` log). Judge glitches only in Release — since the adb switches are Debug-only,
+that means a local Release build with `devIntent` temporarily returning the intent, never
+committed.
 Keep `-O2` in `defaultConfig`, though — move it under `release` and this stops being true.
 
 **Per-segment inference varies ±11 % between runs** (7810–8722 ms measured across four
@@ -253,8 +288,8 @@ one run each. Projecting a change from segment count alone overestimated the `ov
 switch by 36 s.
 
 ### Playback (`StemPlayer`)
-One thread reads block N from all six files and mixes them immediately into a single
-`AudioTrack`. Six independent players (`AudioTrack` or ExoPlayer) have six clocks and drift
+One thread mixes block N from all six stems into a single `AudioTrack`; the decoding is
+on six `StemWorker` threads (one per stem) that execute read orders ~370 ms ahead. Six independent players (`AudioTrack` or ExoPlayer) have six clocks and drift
 apart — audible when the same bar comes from six sources. iOS gets sync from a shared host
 time in `StemMixerEngine`; Android has no equivalent, so mixing in our own code is the only
 reliable route, and it makes sample-exact sync true by construction.
@@ -268,10 +303,120 @@ State: volume/mute/solo live on the UI thread and are published as one new array
 the thread boundary unguarded.
 
 Verified on device via `--ez selftest true` (solo, mute, volume, seek, each visible in the
-`MazutPlayer` log line that prints position, peak and gains).
+`MazutPlayer` log line that prints position, peak, gains, speed, loop and `prekidi` —
+the track's underrun count).
 
-Not in this version: playlists, A–B loop, speed, metronome, background
-playback/MediaSession, and cancelling a running separation (iOS has that button).
+**Decoding must stay parallel and ahead.** With all six decoders pumped in turn on the
+mixing thread, a 23 ms block took 16–40 ms to read (median 22 — every dequeue is IPC to
+`media.swcodec`, so the time is waiting, not computing): playback sat at the edge of
+real time, and an A–B loop jump (codec flush + 100 ms pre-roll, ~200 ms) caused 2–3
+underruns per jump. Workers + 16 blocks of lookahead: 0 underruns. `pump()` also fills
+every free codec input, not one per call.
+
+Speed (50–100 %, pitch kept) is `PlaybackParams` on the track — AudioFlinger's time
+stretch, the counterpart of `AVAudioUnitTimePitch`. `playbackHeadPosition` counts
+**content** frames at any speed (measured: 0.5× moves the song 5 s per 10 s of clock).
+The A–B loop is decided when read orders are **issued** (at B the next order seeks to A,
+gapless) and the position when blocks are **written** (`Mark`: track frame → song frame
+wherever a block doesn't continue the previous one), so the screen jumps to A exactly
+when A is heard. Seeks are now sample-exact (`StemReader.seekTo`: seek 100 ms early, drop
+decoded output by presentation time) — `SEEK_TO_CLOSEST_SYNC` was up to 23 ms off, which
+made A drift. Per-song state lives in `practice.json` (same JSON as iOS `PracticeSettings`)
+via `PracticeSession` (process-level, like `PlayerHolder`); same `persistLoop` rule as iOS.
+`TempoDetector.kt` is a port of the Swift one (same `VERSION`); on the test song Kotlin
+97.16 vs Swift 97.21 BPM. ~6.5 s on the G99 (Swift on a Mac: 0.07 s); it was 17 s, 94 % of
+it decoding: the system AAC decoder costs **~0.9 ms per `queueInputBuffer`** (one per
+1024-sample frame), measured, not the output wait (1 s) or our copying (3 s). Neither
+filling every free input nor thread priority changed it; decoding the stem in 4 parts
+on 4 codecs in parallel did (8 parts: no further gain — `media.swcodec` saturates).
+The same per-frame cost slows `AudioDecoder` (separation input, waveform). `ParallelDecoder`
+splits it the same way, but only for formats proven **identical to sequential decoding over
+the whole file** on the phone (`--es decodetest a.wav,b.mp3,…` compares sample by sample):
+wav 4.7–5.9×, flac 4.9–5.8×, opus 2.9–4.6×. Parts are aligned by the audio itself (seam
+overlap must match bit-exactly; silent overlaps are refused), not by timestamps: after a
+seek CBR mp3 was off by 1359/1071 samples and opus by −312 (its pre-skip). Deliberately
+**not** parallel: **AAC** — the Android AAC decoder has a limiter whose state depends on the
+whole history, so after a seek peaks are limited differently and it diverges *later* (the
+seam check passed while 495k samples differed by up to 0.89); **mp3** — seeking is
+approximate even for CBR. Both go straight to sequential (a failed attempt would cost ~5 s).
+Add a format to `VERIFIED_MIMES` only after `decodetest` shows zero difference. adb: `--ez practicetest true` walks loop,
+0.5× speed + metronome, end of song; `--ez retempo true` ignores the cached tempo once.
+
+The ruler drags the loop like iOS `SongTimelineView` (drag on empty = new loop,
+switched on; near an edge = move A/B; inside = move all; tap inside = on/off), drawn
+as a local draft and committed once on release via `setLoopRegion`.
+
+**Gestures are verified by an instrumented test**, `app/src/androidTest/…/SongTimelineTest`
+(`./gradlew :app:connectedDebugAndroidTest`): `input swipe/tap` is refused on HyperOS
+like `input keyevent`, but a test may touch its own app. Running it installs the
+**debug** build over the release one; `adb install -r` the release APK afterwards.
+Without `android.injected.androidTest.leaveApksInstalledAfterRun=true` (in
+`gradle.properties` — keep it) AGP **uninstalls the app after the tests**, wiping its
+data: the separated-song cache, `practice.json` and the model in `Android/data`. That
+happened once (2026-12-01) and the phone's library was lost.
+
+Not in this version: timeline zoom,
+the timing check, the Learning tab's video/photo/document items, background playback/MediaSession, and cancelling a
+running separation (iOS has that button).
+
+### Tabs: Songs, Playlists, Metronome, Learning
+Same names and order as iOS, but the bar is Android's own Material 3 `NavigationBar` (chosen
+over a copy of the iOS floating capsule after trying both on the phone), translucent with a
+blur of what is behind it via the Haze library (`dev.chrisbanes.haze` 1.5.4 — 1.6+ pulls
+Compose 1.8+; no blur below API 31, a denser tint instead). Tab content is drawn **under** the
+bar so the blur has something to show: every list adds `LocalBottomInset` to its bottom
+padding and bottom-pinned buttons lift by it — a new scrolling screen must do the same, or
+its last row ends up hidden behind the bar. Songs are added to a playlist by
+**long-pressing** a row (menu: Add to playlist / Delete) — the Android stand-in for the iOS
+swipe; the sheet also sets the song's artist (`SongLibrary.setArtist` → `meta.json`), which
+is what fills the automatic Artists section. Playlist playback auto-advances with the
+playlist's pause; library playback does not (same rule as iOS `openCached`).
+
+Learning (`ui/LearningScreen.kt`) mirrors iOS `LearningView`: the root is a folder like any
+other with the Practice section above it, subfolders open inside the tab, long-press gives
+Rename/Delete. Only **YouTube links** can be added, and they open in the YouTube app or the
+browser via `ACTION_VIEW`: the app deliberately has no `INTERNET` permission, so there is no
+embedded player, no thumbnail and no fetched title (the add dialog asks for a title instead).
+`folders.json` keeps the iOS Codable shape (`source: {"youtube": {"videoID": …}}`, `dateAdded`
+in seconds since 2001, `deletedIDs` tombstones) so a library can move between platforms.
+
+The four drills are ports of the iOS ones. The theory in `learning/` (`Chords.kt`,
+`Scales.kt`, `MusicTheory.kt`) is a line-for-line translation and was checked against the
+Swift source by dumping every chord shape, all 24 keys with their chords and every scale
+position in all 12 keys from both and diffing: identical (1848 lines). Re-run that check after
+changing either side — a wrong shape or spelling crashes nothing. Find the Note needs
+`RECORD_AUDIO` (the only runtime permission besides notifications), asked on its Start. The
+tuner reads `AudioRecord` (`UNPROCESSED`, else `VOICE_RECOGNITION` — no AGC, the counterpart
+of iOS `.measurement`) in chunks sized from the device rate to ~85 ms (4096 at 48 kHz, like the iOS tap), since
+`NoteTrainer.HOLD_READINGS` counts readings, not milliseconds — a fixed 4096 would make the
+hold ~10 % longer at 44.1 kHz. `Tuner.stop()` stops (never releases) the recorder so a
+blocked `read` returns; the reader thread releases it, and `start()` waits for that thread
+by re-posting, never by blocking the main thread. The mic stops when the screen
+leaves or the app goes to the background (`ON_STOP`). adb: `--es learn chords|circle|scales|notes`
+opens a drill, `--ez notesstart true` starts a round (the `MazutTuner` log tag shows read
+errors). `install -g` is refused on HyperOS, so grant the mic once by hand or with
+`adb shell pm grant com.tarmi.mazut android.permission.RECORD_AUDIO` (not yet tried on HyperOS).
+
+`Metronome` is a process-level object (like `PlayerHolder`) that loops a pre-rendered
+one-measure buffer into a blocking `MODE_STREAM` `AudioTrack` — sample-accurate the same
+way as iOS `scheduleBuffer(.loops)`. Not `MODE_STATIC` + `setLoopPoints`: 6/4 at 40 BPM is
+~9 s of audio, beyond what a static buffer reliably gets. adb switches, since the screen
+cannot be tapped: `--es tab songs|playlists|metronome|learning`, `--es learn …` (above), `--ez metronome true|false`,
+`--ei bpm N`, `--es sound click|drums`, `--es groove basic|rock|shuffle|funk|waltz|bossa`
+(a groove also switches the sound to drums — it is inaudible with the click); the
+`MazutMetronome` log line shows what started.
+
+Every metronome change (tempo, time signature, sound, groove, start/stop) goes to one
+background thread and builds a **fresh** `AudioTrack` with its own writer thread and its own
+stop flag; requests are coalesced, and the BPM slider commits only on release. Reusing one
+track via pause/flush with a shared `writing` flag let a writer that missed its join keep
+writing the old measure next to the new one, and `flush` is not guaranteed to reset
+`playbackHeadPosition` (the beat indicator reads it). Don't "simplify" back to that.
+The track is released **by its own writer thread** on exit, never by the control thread:
+`release` while another thread sits in native `write` is a native race, and a writer that
+misses the 500 ms join is exactly there. The control thread never reads Compose state —
+`requestApply` snapshots it on the main thread (`Settings`, with a request number so a failed
+start resets the button only if no newer request arrived).
 
 ### Screens (`android/app/.../ui/`)
 The library list and the player are drawn to match iOS — same red, same wallpaper
@@ -287,6 +432,18 @@ six stems, decoded **one at a time** with energy summed per bucket, so the whole
 is never in memory.
 
 ### Android-specific traps (do not regress)
+- **A cache is complete only with its `.complete-<ext>` marker**, written by
+  `MazutSeparator` as the very last step. File sizes say nothing: the muxer writes data
+  into all six files from the first block and the moov atom only in `stop()`, so a process
+  killed mid-run (LMK, `adb install -r`) used to leave six non-empty unplayable files that
+  the cache then served forever. Caches from before the marker are checked once (m4a only:
+  every stem must open with a duration) and get the marker if they pass.
+- **`StemPlayer` starts the track only once it holds `PRIME_BLOCKS` (7 of 8, ~160 ms)**, after
+  opening and after every flush (seek): `play()` on an empty track used to start it dry
+  while the decoders were still warming up — 2–13 underruns at start and after seeks.
+- **`StemPlayer`'s track is released only by the player thread**, on its way out;
+  `close()` pauses and joins. If the thread dies (decoder error, stem timeout) `play()`
+  reopens the stems at the same position and speed (`recover`), else shows `failure`.
 - **Never call `MediaCodec.start()` after `flush()` in synchronous mode.** That rule is for
   the *asynchronous* mode; in synchronous mode `flush()` leaves the codec Running and
   `start()` throws `IllegalStateException`, killing the player thread on the first seek.
