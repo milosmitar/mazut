@@ -35,6 +35,18 @@ android {
     kotlin { jvmToolchain(17) }
 }
 
+// QNN (Qualcomm NPU/GPU) postoji samo u posebnom AAR-u, i to kasni za glavnim
+// (1.29 vs 1.32). Zato je prekidac, a ne zamena: `-Pqnn` (bench.sh: BENCH_QNN=1).
+// Bez njega CPU brojevi ostaju na istoj verziji ORT-a kao aplikacija.
+val qnn = project.hasProperty("qnn")
+
+android.packaging {
+    // QNN HTP backend ucitava *Skel.so sa diska u DSP; iz nekompresovanog APK-a
+    // ih ne nalazi. Zato se .so fajlovi raspakuju pri instalaciji.
+    if (qnn) jniLibs.useLegacyPackaging = true
+}
+
 dependencies {
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    if (qnn) implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
+    else implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 }

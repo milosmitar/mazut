@@ -29,7 +29,7 @@ struct OrtInference::Impl {
 OrtInference::OrtInference() : impl_(std::make_unique<Impl>()) {}
 OrtInference::~OrtInference() = default;
 
-bool OrtInference::open(const std::string& modelPath, int threads) {
+bool OrtInference::open(const std::string& modelPath, int threads, bool spin) {
     const int S = DemucsParams::kStems;
     const int C = DemucsParams::kChannels;
     const int F = DemucsParams::kFreqBins;
@@ -38,6 +38,7 @@ bool OrtInference::open(const std::string& modelPath, int threads) {
 
     try {
         if (threads > 0) impl_->opts.SetIntraOpNumThreads(threads);
+        impl_->opts.AddConfigEntry("session.intra_op.allow_spinning", spin ? "1" : "0");
         impl_->opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         impl_->session = std::make_unique<Ort::Session>(impl_->env, modelPath.c_str(), impl_->opts);
     } catch (const std::exception& e) {

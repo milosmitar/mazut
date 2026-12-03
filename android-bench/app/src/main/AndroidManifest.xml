@@ -6,6 +6,13 @@
         android:theme="@android:style/Theme.Material.Light"
         android:allowBackup="false">
 
+        <!-- QNN: od Androida 12 aplikacija vidi vendor .so samo ako ga ovde
+             prijavi. Bez libcdsprpc QNN ne dolazi do Hexagon NPU-a, bez
+             libOpenCL ne dolazi do Adreno GPU-a ("not accessible for the
+             namespace" u logcat-u), i tada sve tiho ide na CPU. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

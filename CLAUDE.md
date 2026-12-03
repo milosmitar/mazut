@@ -366,8 +366,14 @@ data: the separated-song cache, `practice.json` and the model in `Android/data`.
 happened once (2026-12-01) and the phone's library was lost.
 
 Not in this version: timeline zoom,
-the timing check, the Learning tab's video/photo/document items, background playback/MediaSession, and cancelling a
-running separation (iOS has that button).
+the timing check, the Learning tab's video/photo/document items, and background playback/MediaSession.
+
+**Cancelling a separation** (overlay button, like iOS, plus a Cancel action on the notification) sets
+`SeparationBus.cancelRequested`; the wrapping `StemSink` in `MazutSeparator` returns `false` on the next
+segment, which stops the native pipeline the same way an encoder failure does — no separate JNI path. The
+partial cache dir is deleted after the encoders are aborted. Measured: stops within one segment (5 s on the
+MT6789). adb: `--ez cancel true` — but a dev switch sent to an **already running** app needs
+`am start --activity-single-top …`; plain `am start` just brings the task to front and drops the extras.
 
 ### Tabs: Songs, Playlists, Metronome, Learning
 Same names and order as iOS, but the bar is Android's own Material 3 `NavigationBar` (chosen
@@ -479,6 +485,11 @@ is never in memory.
   to SVG and rendering with `qlmanage -t`.
 - **The pipeline is sequential, deliberately.** Do NOT copy the iOS GPU/CPU pipelining:
   on Android inference runs on the CPU, so overlapping DSP would steal the same cores.
+- **ORT threads spin = off** (`MazutSeparator.SPIN`, `session.intra_op.allow_spinning = 0`). On the
+  8 Elite in `android-bench` (2026-12-02), 8 threads *with* spinning was ~2× slower in three of four
+  measurements (4080–4954 ms/segment) than without (1857/2595 ms); busy-waiting threads take cores from
+  the ones computing. Bench runs there vary a lot (HyperOS scheduler), so confirm on a real song with
+  several runs per setting: `--ei threads N --ez spin true|false` override both without a rebuild.
 - **Keep the CPU EP with all cores.** Measured, not assumed: XNNPACK is 1.75× slower and
   wants 3.3 GB; NNAPI is 5.9× slower. int8 and a 3.9 s window both destroyed quality for
   no speed gain. The GPU path was assessed and rejected. See `conversion/README.md` before

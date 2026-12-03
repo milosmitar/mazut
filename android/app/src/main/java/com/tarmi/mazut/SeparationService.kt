@@ -46,6 +46,14 @@ class SeparationService : Service() {
         // samo sa POSLEDNJIM isporučenim id-om, pa bi nepotvrđen odbijen
         // zahtev ostavio servis pokrenut bez posla i bez notifikacije, zauvek.
         currentStartId = startId
+        // Dugme „Cancel" iz notifikacije. Stiže kao običan startService (ne
+        // startForegroundService), pa ovde ne treba startForeground().
+        if (intent?.action == ACTION_CANCEL) {
+            Log.i(TAG, "prekid iz notifikacije")
+            SeparationBus.requestCancel()
+            if (worker == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (worker != null) {
             Log.i(TAG, "razdvajanje već radi, ignorišem novi zahtev")
             // Pozivalac je upotrebio startForegroundService(), pa i na ovoj
@@ -78,8 +86,13 @@ class SeparationService : Service() {
         val wav = intent.getBooleanExtra(EXTRA_WAV, false)
         val dumpMix = intent.getBooleanExtra(EXTRA_DUMP_MIX, false)
         val export = intent.getBooleanExtra(EXTRA_EXPORT, false)
+        val tuning = MazutSeparator.OrtTuning(
+            threads = intent.getIntExtra(EXTRA_THREADS, 0),
+            spin = if (intent.hasExtra(EXTRA_SPIN)) intent.getBooleanExtra(EXTRA_SPIN, true) else null,
+        )
 
-        worker = Thread({ run(source, fresh, wav, dumpMix, export) }, "mazut-separation")
+        SeparationBus.clearCancel()
+        worker = Thread({ run(source, fresh, wav, dumpMix, export, tuning) }, "mazut-separation")
             .apply { start() }
         // START_NOT_STICKY: ako nas sistem ubije, nema smisla da nas vrati sa
         // praznim intentom — korisnik će ponoviti sam.
@@ -119,6 +132,7 @@ class SeparationService : Service() {
         wav: Boolean = false,
         dumpMix: Boolean = false,
         export: Boolean = false,
+        tuning: MazutSeparator.OrtTuning = MazutSeparator.OrtTuning(),
     ) {
         // Ime za prikaz se razreši jednom: za SAF `Uri` je to upit nad
         // `ContentResolver`-om, a treba i notifikaciji i `SeparationBus`-u.
@@ -136,8 +150,14 @@ class SeparationService : Service() {
                 fresh = fresh,
                 wav = wav,
                 dumpMix = dumpMix,
+                tuning = tuning,
+                isCancelled = { SeparationBus.cancelRequested },
             ) { stage, fraction ->
-                SeparationBus.publish(SeparationBus.State.Working(label, stage, fraction))
+                SeparationBus.publish(
+                    SeparationBus.State.Working(
+                        label, stage, fraction, cancelling = SeparationBus.cancelRequested
+                    )
+                )
                 // Notifikacija se osvežava najviše jednom u sekundi; češće je
                 // samo opterećenje za sistem, a korisnik ne vidi razliku.
                 val now = System.currentTimeMillis()
@@ -159,6 +179,11 @@ class SeparationService : Service() {
                         if (result.fromCache) "from cache"
                         else "done in ${result.elapsedMs / 1000} s",
                     )
+                }
+                is MazutSeparator.Result.Cancelled -> {
+                    // Kao iOS: prekid nije greška — nema dijaloga ni završne
+                    // notifikacije, ekran se samo vraća na listu.
+                    SeparationBus.publish(SeparationBus.State.Idle)
                 }
                 is MazutSeparator.Result.Failed -> {
                     SeparationBus.publish(
@@ -215,13 +240,22 @@ class SeparationService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val cancel = PendingIntent.getService(
+            this, 1, Intent(this, SeparationService::class.java).setAction(ACTION_CANCEL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return Notification.Builder(this, CHANNEL)
             .setContentTitle(label)
             .setContentText(if (percent > 0) "$stage — $percent %" else stage)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentIntent(open)
             .setOngoing(ongoing)
-            .apply { if (ongoing) setProgress(100, percent.coerceIn(0, 100), percent <= 0) }
+            .apply {
+                if (ongoing) {
+                    setProgress(100, percent.coerceIn(0, 100), percent <= 0)
+                    addAction(Notification.Action.Builder(null, "Cancel", cancel).build())
+                }
+            }
             .build()
     }
 
@@ -259,12 +293,15 @@ class SeparationService : Service() {
         // slabije telefone, a i dalje je rok.
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
 
+        const val ACTION_CANCEL = "com.tarmi.mazut.CANCEL_SEPARATION"
         const val EXTRA_FILE = "file"
         const val EXTRA_URI = "uri"
         const val EXTRA_FRESH = "fresh"
         const val EXTRA_WAV = "wav"
         const val EXTRA_DUMP_MIX = "dumpMix"
         const val EXTRA_EXPORT = "export"
+        const val EXTRA_THREADS = "threads"
+        const val EXTRA_SPIN = "spin"
 
         fun start(
             context: Context,
@@ -274,6 +311,7 @@ class SeparationService : Service() {
             wav: Boolean = false,
             dumpMix: Boolean = false,
             export: Boolean = false,
+            tuning: MazutSeparator.OrtTuning = MazutSeparator.OrtTuning(),
         ) {
             val intent = Intent(context, SeparationService::class.java).apply {
                 file?.let { putExtra(EXTRA_FILE, it) }
@@ -282,6 +320,8 @@ class SeparationService : Service() {
                 putExtra(EXTRA_WAV, wav)
                 putExtra(EXTRA_DUMP_MIX, dumpMix)
                 putExtra(EXTRA_EXPORT, export)
+                if (tuning.threads > 0) putExtra(EXTRA_THREADS, tuning.threads)
+                tuning.spin?.let { putExtra(EXTRA_SPIN, it) }
             }
             context.startForegroundService(intent)
         }

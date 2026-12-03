@@ -30,9 +30,9 @@ class NativeSeparator : AutoCloseable {
     val isOpen: Boolean get() = handle != 0L
 
     /** Vraća null kad je model učitan, inače poruku greške. */
-    fun open(modelPath: String, threads: Int = 0): String? {
+    fun open(modelPath: String, threads: Int = 0, spin: Boolean = false): String? {
         check(handle == 0L) { "open() already called" }
-        handle = nativeOpen(modelPath, threads)
+        handle = nativeOpen(modelPath, threads, spin)
         if (handle == 0L) {
             // nativeOpen briše svoj primerak pri grešci, pa poruka ide kroz log;
             // ovde se vraća nešto što se može prikazati korisniku.
@@ -67,7 +67,7 @@ class NativeSeparator : AutoCloseable {
         }
     }
 
-    private external fun nativeOpen(modelPath: String, threads: Int): Long
+    private external fun nativeOpen(modelPath: String, threads: Int, spin: Boolean): Long
     private external fun nativeClose(handle: Long)
     private external fun nativeLastError(handle: Long): String
     private external fun nativeSampleRate(): Int

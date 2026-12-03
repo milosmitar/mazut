@@ -13,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -114,7 +115,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (savedInstanceState == null) startFromIntent(devIntent(intent))
+        if (savedInstanceState == null) {
+            readCancelSwitch(dev)
+            startFromIntent(dev)
+        }
     }
 
     /**
@@ -132,7 +136,19 @@ class MainActivity : ComponentActivity() {
         practiceTest = dev?.getBooleanExtra("practicetest", false) == true
         if (dev?.getBooleanExtra("retempo", false) == true) PracticeSession.forceTempoOnce = true
         readDevSwitches(dev)
+        readCancelSwitch(dev)
         startFromIntent(dev)
+    }
+
+    /**
+     * `--ez cancel true` — isto što i dugme „Cancel" (ekran se sa adb-a ne može
+     * dodirnuti). Odvojeno od `readDevSwitches`, jer se ono čita i kad se
+     * Activity ponovo pravi (rotacija): stari intent bi tada prekinuo neko
+     * kasnije, nepovezano razdvajanje. Aplikaciji koja već radi šalje se sa
+     * `am start --activity-single-top`, inače intent ne stigne do onNewIntent.
+     */
+    private fun readCancelSwitch(intent: Intent?) {
+        if (intent?.getBooleanExtra("cancel", false) == true) SeparationBus.requestCancel()
     }
 
     /**
@@ -184,7 +200,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Pokretanje iz adb-a (--es file …, --ez fresh/wav/export/dumpMix true). */
+    /** Pokretanje iz adb-a (--es file …, --ez fresh/wav/export/dumpMix true, --ei threads N, --ez spin b). */
     private fun startFromIntent(intent: Intent?) {
         val name = intent?.getStringExtra("file") ?: return
         if (!File(getExternalFilesDir(null), name).isFile) return
@@ -194,6 +210,10 @@ class MainActivity : ComponentActivity() {
             wav = intent.getBooleanExtra("wav", false),
             dumpMix = intent.getBooleanExtra("dumpMix", false),
             export = intent.getBooleanExtra("export", false),
+            tuning = MazutSeparator.OrtTuning(
+                threads = intent.getIntExtra("threads", 0),
+                spin = if (intent.hasExtra("spin")) intent.getBooleanExtra("spin", true) else null,
+            ),
         )
     }
 
@@ -591,9 +611,9 @@ private val TAB_ITEMS = listOf(
 private const val SORT_KEY = "librarySort"
 
 /**
- * Napredak razdvajanja preko celog ekrana — iOS `separationOverlay`. Bez
- * dugmeta za prekid: posao drži foreground servis, koji još nema prekidanje
- * (iOS ga ima; to je razlika koja ostaje za sledeću fazu).
+ * Napredak razdvajanja preko celog ekrana — iOS `separationOverlay`, sa istim
+ * dugmetom „Cancel". Prekid stiže posle tekućeg segmenta (do ~8 s na G99), pa
+ * dugme do tada piše „Cancelling…" i ne prima nove dodire.
  */
 @Composable
 private fun SeparationOverlay(s: SeparationBus.State.Working) {
@@ -641,6 +661,28 @@ private fun SeparationOverlay(s: SeparationBus.State.Working) {
                     s.label,
                     fontSize = 13.sp, color = MazutSecondary, textAlign = TextAlign.Center,
                 )
+                Spacer(Modifier.height(16.dp))
+                // `s.cancelling` pokriva prekid iz notifikacije; lokalni
+                // `tapped` gasi dugme odmah na dodir, bez čekanja na Bus.
+                var tapped by remember { mutableStateOf(false) }
+                val cancelling = tapped || s.cancelling
+                OutlinedButton(
+                    onClick = {
+                        tapped = true
+                        SeparationBus.requestCancel()
+                    },
+                    enabled = !cancelling,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = if (cancelling) 0.3f else 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = Color.White,
+                        disabledContentColor = Color.White.copy(alpha = 0.5f),
+                    ),
+                ) {
+                    Text(
+                        if (cancelling) "Cancelling…" else "Cancel",
+                        fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
     }

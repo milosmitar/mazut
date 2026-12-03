@@ -51,8 +51,10 @@ if [ ${#MODELS[@]} -eq 0 ]; then
 fi
 [ ${#MODELS[@]} -gt 0 ] || { echo "Nema .onnx modela. Pokreni prvo: conversion/.venv/bin/python export_onnx.py"; exit 1; }
 
-echo "→ build (release)"
-"$HERE/gradlew" -p "$HERE" assembleRelease -q
+GRADLE_ARGS=()
+[ -n "${BENCH_QNN:-}" ] && GRADLE_ARGS+=(-Pqnn)
+echo "→ build (release${BENCH_QNN:+, QNN AAR})"
+"$HERE/gradlew" -p "$HERE" assembleRelease -q ${GRADLE_ARGS[@]+"${GRADLE_ARGS[@]}"}
 
 APK="$HERE/app/build/outputs/apk/release/app-release.apk"
 installed() { adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -q "^package:$PKG$"; }
@@ -112,6 +114,8 @@ done
 EXTRAS=""
 [ -n "${BENCH_ITERS:-}" ]  && EXTRAS="$EXTRAS --ei iters $BENCH_ITERS"
 [ -n "${BENCH_WARMUP:-}" ] && EXTRAS="$EXTRAS --ei warmup $BENCH_WARMUP"
+# BENCH_SET=threads | qnn — skup konfiguracija (vidi MainActivity.configs)
+[ -n "${BENCH_SET:-}" ]    && EXTRAS="$EXTRAS --es set $BENCH_SET"
 
 # Stare SNR reference brisemo — model se mogao promeniti od proslog puta.
 adb shell "rm -f $DEST/ref_*.bin" >/dev/null 2>&1 || true
@@ -126,6 +130,20 @@ watchdog() {
       if [ -n "$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')" ]; then break; fi
       sleep 1
     done
+    # HyperOS zamrzne (AurogonImmobulusMode) app koji nije u prvom planu, pa
+    # proces postoji, a onCreate se nikad ne izvrsi i logcat ceka doveka. To se
+    # desava kad se telefon koristi tokom merenja. Ako za 30 s nema ni jedne
+    # linije, prijavi to umesto da visi.
+    for _ in $(seq 1 30); do
+      if [ -n "$(adb logcat -d -s MazutBench:I 2>/dev/null | grep -v '^---------')" ]; then break; fi
+      sleep 1
+    done
+    if [ -z "$(adb logcat -d -s MazutBench:I 2>/dev/null | grep -v '^---------')" ]; then
+      focus=$(adb shell dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | tr -d '\r')
+      adb shell log -p i -t MazutBench \
+        "PUKLO: bench nije krenuo za 30 s (u prvom planu je druga aplikacija?) $focus" >/dev/null 2>&1
+      exit 0
+    fi
     while :; do
       sleep 3
       if [ -z "$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')" ]; then
@@ -148,7 +166,12 @@ run_once() {
   # shellcheck disable=SC2086
   adb shell am start -n "$PKG/.MainActivity" $EXTRAS "$@" >/dev/null
   wd=$(watchdog)
-  adb logcat -s MazutBench:I | while IFS= read -r line; do
+  # Process substitution, NE `adb logcat | while`: posle `break` pipeline ceka da
+  # logcat izadje, a on izlazi tek kad pokusa da upise SLEDECU liniju — koja
+  # posle "=== KRAJ ===" ne dolazi, pa je skripta visila doveka. Ovako petlja
+  # izadje odmah, a logcat ubijamo rucno.
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
     msg="${line#*MazutBench: }"
     case "$msg" in
       "=== KRAJ ==="*) break ;;
@@ -157,7 +180,8 @@ run_once() {
       "--------- beginning"*) ;;
       *) echo "$msg" ;;
     esac
-  done
+  done < <(adb logcat -s MazutBench:I)
+  pkill -f "adb logcat -s MazutBench:I" 2>/dev/null || true
   kill "$wd" 2>/dev/null || true
   if ! adb shell pidof "$PKG" >/dev/null 2>&1; then
     crash=$(adb logcat -d -b crash 2>/dev/null | tr -d '\r' | tail -20)
@@ -172,6 +196,14 @@ else
   echo "→ trazim listu konfiguracija"
   CFGS=$(run_once --ez listConfigs true | sed -n 's/^CONFIG: //p')
   [ -n "$CFGS" ] || { echo "Nisam dobio listu konfiguracija."; exit 1; }
+  # BENCH_REVERSE=1: obrnut redosled. Telefon se greje kroz seriju, pa kasnije
+  # konfiguracije ispadaju sporije; dva prolaza u suprotnim smerovima to ponistavaju.
+  # PRVA konfiguracija ostaje prva: ona upisuje SNR referencu (u `qnn` skupu to
+  # je CPU) — obrnuta bi referencu dala EP-u koji se upravo proverava.
+  # awk umesto `tail -r`, koji postoji samo na BSD/macOS-u.
+  if [ -n "${BENCH_REVERSE:-}" ]; then
+    CFGS=$(printf '%s\n' "$CFGS" | awk 'NR==1 {print; next} {a[++n]=$0} END {for (i=n; i>0; i--) print a[i]}')
+  fi
   echo "   $(printf '%s' "$CFGS" | tr '\n' ' ')"
   for c in $CFGS; do
     echo ""

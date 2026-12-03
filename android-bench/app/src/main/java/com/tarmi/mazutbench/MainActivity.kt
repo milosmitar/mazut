@@ -39,6 +39,7 @@ import kotlin.math.log10
  *   --ei iters N / --ei warmup N   broj iteracija
  *   --es only "CPU x4"            samo konfiguracije koje sadrze taj tekst
  *   --ez listConfigs true         ispisi imena konfiguracija i izadji
+ *   --es set threads|qnn          koji skup konfiguracija (bez toga: osnovni)
  *
  * Oblici ulaza se citaju iz modela, pa isti APK meri i prozor 7.8 s (T=336,
  * N=343980) i 3.9 s (T=168, N=171990) bez prepravke.
@@ -52,6 +53,7 @@ class MainActivity : Activity() {
     private var iters = 3
     private var only: String? = null
     private var listOnly = false
+    private var set = "base"
 
     /** Svaki N-ti element izlaza se cuva za SNR poredjenje (ceo izlaz je ~83 MB). */
     private val sampleStride = 101
@@ -62,6 +64,17 @@ class MainActivity : Activity() {
         warmup = intent?.getIntExtra("warmup", warmup) ?: warmup
         only = intent?.getStringExtra("only")
         listOnly = intent?.getBooleanExtra("listConfigs", false) ?: false
+        set = intent?.getStringExtra("set") ?: set
+        // QNN HTP: DSP trazi *Skel.so po ADSP_LIBRARY_PATH-u, a sistem ga vec
+        // postavlja na /odm/lib/rfsa/adsp — gde Xiaomi drzi SVOJ libQnnHtpV79Skel.so
+        // druge QNN verzije. Stub iz APK-a (2.42) + tudji skel = "Failed to create
+        // device: QNN_DEVICE_ERROR_INVALID_CONFIG". Nas folder mora biti prvi.
+        val adsp = System.getenv("ADSP_LIBRARY_PATH")
+        android.system.Os.setenv(
+            "ADSP_LIBRARY_PATH",
+            applicationInfo.nativeLibraryDir + (adsp?.let { ";$it" } ?: ""),
+            true,
+        )
         view = TextView(this).apply { textSize = 11f; setPadding(24, 24, 24, 24) }
         setContentView(ScrollView(this).apply { addView(view) })
         Thread { runCatching { bench() }.onFailure { log("\nPUKLO: ${it.stackTraceToString()}") } }.start()
@@ -126,7 +139,78 @@ class MainActivity : Activity() {
     private data class Cfg(val key: String, val name: String,
                            val apply: (OrtSession.SessionOptions) -> Unit)
 
-    private fun configs(cores: Int): List<Cfg> {
+    private fun configs(cores: Int): List<Cfg> = when (set) {
+        "threads" -> threadConfigs(cores)
+        "qnn" -> qnnConfigs(cores)
+        else -> baseConfigs(cores)
+    }
+
+    /**
+     * CPU EP sa svakim brojem niti od 1 do svih jezgara, plus sve niti bez
+     * spinovanja. Aplikacija danas uzima min(jezgra, 8); 4→8 je na G99 dalo samo
+     * 8 %, a na big.LITTLE manje niti ponekad bude brze (brza jezgra ne cekaju
+     * spora na barijeri), i svaka nit dodaje memoriju u ORT arenu.
+     */
+    private fun threadConfigs(cores: Int): List<Cfg> {
+        val list = (1..cores).map { t ->
+            Cfg("cpu$t", "CPU x$t niti") { it.setIntraOpNumThreads(t) }
+        }.toMutableList()
+        // Spinovanje: niti cekaju posao vrteci se umesto da spavaju. Na telefonu
+        // to moze da greje i da obori takt velikih jezgara.
+        list += Cfg("cpu$cores-nospin", "CPU x$cores bez spin") {
+            it.setIntraOpNumThreads(cores)
+            it.addConfigEntry("session.intra_op.allow_spinning", "0")
+        }
+        return list
+    }
+
+    /**
+     * QNN (Qualcomm): HTP = Hexagon NPU, GPU = Adreno. Radi samo na Snapdragon-u
+     * i samo iz `-Pqnn` builda; drugde se ispise "nedostupno".
+     *
+     * Prvi je CPU, jer on upisuje SNR referencu (bench.sh je brise na startu).
+     * SNR kolona je ovde presudna: HTP racuna u fp16/int8, kao iOS ANE koji je
+     * za ovaj model davao djubre. Brz a netacan EP je bezvredan.
+     */
+    private fun qnnConfigs(cores: Int): List<Cfg> {
+        val htp = mapOf(
+            "backend_path" to "libQnnHtp.so",
+            "enable_htp_fp16_precision" to "1",          // fp32 model → fp16 na NPU-u
+            "htp_performance_mode" to "burst",
+            "htp_graph_finalization_optimization_mode" to "3",
+        )
+        return listOf(
+            Cfg("cpu$cores", "CPU x$cores niti") { it.setIntraOpNumThreads(cores) },
+            // Sa CPU fallback-om: op-ovi koje HTP ne ume idu na CPU. Ako je ovo
+            // jedva brze od CPU-a, graf je iscepkan — pogledaj qnn-htp-strict.
+            Cfg("qnn-htp", "QNN HTP fp16") {
+                it.setIntraOpNumThreads(cores)
+                it.addQnn(htp)
+            },
+            // Bez fallback-a: pada ako ijedan op ne moze na NPU, a poruka kaze koji.
+            Cfg("qnn-htp-strict", "QNN HTP strict") {
+                it.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                it.addQnn(htp)
+            },
+            // "Failed to create device: QNN_DEVICE_ERROR_INVALID_CONFIG" na 8 Elite
+            // sa opcijama iznad. Dve varijante da se suzi uzrok: samo backend, i
+            // eksplicitno zadat cip (SM8750 = soc_model 69, Hexagon v79).
+            Cfg("qnn-htp-min", "QNN HTP min") {
+                it.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                it.addQnn(mapOf("backend_path" to "libQnnHtp.so"))
+            },
+            Cfg("qnn-htp-soc", "QNN HTP soc69") {
+                it.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                it.addQnn(htp + mapOf("soc_model" to "69", "htp_arch" to "79"))
+            },
+            Cfg("qnn-gpu", "QNN GPU") {
+                it.setIntraOpNumThreads(cores)
+                it.addQnn(mapOf("backend_path" to "libQnnGpu.so"))
+            },
+        )
+    }
+
+    private fun baseConfigs(cores: Int): List<Cfg> {
         val list = mutableListOf<Cfg>()
         // CPU EP sa razlicitim brojem nitki: pokazuje da li se skalira (na
         // big.LITTLE retko linearno).
@@ -158,8 +242,8 @@ class MainActivity : Activity() {
         return mix.last().toDouble() / SAMPLE_RATE
     }
 
-    /** Segmenata u pesmi od 3.5 min pri overlap-u 0.1 (isto kao DemucsSeparator). */
-    private fun segmentsPerSong(window: Double): Int = ceil(210.0 / (window * 0.9)).toInt()
+    /** Segmenata u pesmi od 3.5 min pri overlap-u 0.25 (isto kao pipeline.h i DemucsSeparator). */
+    private fun segmentsPerSong(window: Double): Int = ceil(210.0 / (window * 0.75)).toInt()
 
     private fun runCfg(
         env: OrtEnvironment,

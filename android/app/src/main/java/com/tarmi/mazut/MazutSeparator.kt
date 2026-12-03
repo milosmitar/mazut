@@ -24,6 +24,9 @@ class MazutSeparator(private val context: Context) {
         ) : Result
 
         data class Failed(val message: String) : Result
+
+        /** Korisnik je prekinuo; delimični fajlovi su obrisani. */
+        data object Cancelled : Result
     }
 
     private val cache = StemCache(context)
@@ -52,6 +55,8 @@ class MazutSeparator(private val context: Context) {
         fresh: Boolean = false,
         wav: Boolean = false,
         dumpMix: Boolean = false,
+        tuning: OrtTuning = OrtTuning(),
+        isCancelled: () -> Boolean = { false },
         onProgress: (stage: String, fraction: Double) -> Unit,
     ): Result {
         val model = modelFile()
@@ -63,6 +68,9 @@ class MazutSeparator(private val context: Context) {
             val tHash = System.currentTimeMillis()
             val hash = cache.hashOf(source)
             Log.i(TAG, "hash za ${System.currentTimeMillis() - tHash} ms")
+            // I pre keš-pogotka: korisnik je mogao prekinuti za vreme heširanja,
+            // a ne očekuje da mu se pesma posle toga otvori.
+            if (isCancelled()) return Result.Cancelled
 
             if (fresh) {
                 Log.i(TAG, "brišem keš za $hash")
@@ -88,6 +96,7 @@ class MazutSeparator(private val context: Context) {
                 )
             }
 
+            if (isCancelled()) return Result.Cancelled
             onProgress("decoding", 0.0)
             val tDecode = System.currentTimeMillis()
             val audio = AudioDecoder.decode(context, source)
@@ -100,6 +109,8 @@ class MazutSeparator(private val context: Context) {
             )
 
             if (dumpMix) dumpDecodedMix(audio)
+            // Dekodiranje se ne da prekinuti iznutra, pa se proverava posle.
+            if (isCancelled()) return Result.Cancelled
 
             cache.prepare(hash)
             // WAV put je dijagnostika: ista konverzija u int16, bez enkodera.
@@ -107,10 +118,28 @@ class MazutSeparator(private val context: Context) {
                 File(cache.dirFor(hash), "$it.$ext")
             }
 
+            var cancelled = false
             NativeSeparator().use { native ->
-                native.open(model.absolutePath, threads())?.let { return Result.Failed(it) }
+                native.open(
+                    model.absolutePath,
+                    tuning.threads.takeIf { it > 0 } ?: threads(),
+                    tuning.spin ?: SPIN,
+                )?.let { return Result.Failed(it) }
 
                 val writer: StemSink = if (wav) WavStemWriter(files) else AacStemWriter(files)
+                // Prekid ide kroz sink: native pipeline staje čim `write`
+                // vrati false (isto kao kad enkoder pukne), a ovo se poziva
+                // posle svakog segmenta. Zato nema posebnog JNI puta za prekid.
+                val sink = object : StemSink {
+                    override fun write(stem: Int, left: java.nio.ByteBuffer,
+                                       right: java.nio.ByteBuffer, count: Int): Boolean {
+                        if (isCancelled()) {
+                            cancelled = true
+                            return false
+                        }
+                        return writer.write(stem, left, right, count)
+                    }
+                }
                 try {
                     onProgress("separating", 0.0)
                     val error = native.separate(
@@ -118,7 +147,7 @@ class MazutSeparator(private val context: Context) {
                         right = audio.right,
                         frames = audio.frames,
                         inputRate = audio.sampleRate,
-                        sink = writer,
+                        sink = sink,
                         progress = object : ProgressListener {
                             override fun onProgress(fraction: Double) {
                                 onProgress("separating", fraction)
@@ -130,33 +159,47 @@ class MazutSeparator(private val context: Context) {
                         is WavStemWriter -> writer.lastError
                         else -> null
                     }
-                    if (error != null) {
-                        cache.clear(hash)
-                        return Result.Failed(writerError ?: error)
-                    }
-                    // finish() pre provere: dok se dužine ne upišu (moov atom
-                    // za AAC, RIFF zaglavlje za WAV), fajlovi su nepotpuni.
-                    when (writer) {
-                        is AacStemWriter -> writer.finish()
-                        is WavStemWriter -> writer.finish()
-                    }
-                    // finish() prijavljuje greske preko lastError, pa se MORA
-                    // procitati POSLE njega. Muxer koji je stigao do start()
-                    // ali ne do stop() ostavi fajl bez moov atoma: duzina je
-                    // > 0, pa bi provera po duzini rekla da je kes potpun i
-                    // neodsvirljiv fajl bi ostao zakesiran zauvek.
-                    val afterFinish = when (writer) {
-                        is AacStemWriter -> writer.lastError
-                        is WavStemWriter -> writer.lastError
-                        else -> null
-                    }
-                    if (afterFinish != null) {
-                        cache.clear(hash)
-                        return Result.Failed(afterFinish)
+                    // Prekinuto: bez finish() i bez provere grešaka — enkoderi
+                    // se prekidaju u `finally`, a fajlovi se brišu tek posle
+                    // toga (ispod), da ih radne niti ne bi ponovo napravile.
+                    if (!cancelled) {
+                        if (error != null) {
+                            cache.clear(hash)
+                            return Result.Failed(writerError ?: error)
+                        }
+                        // finish() pre provere: dok se dužine ne upišu (moov atom
+                        // za AAC, RIFF zaglavlje za WAV), fajlovi su nepotpuni.
+                        when (writer) {
+                            is AacStemWriter -> writer.finish()
+                            is WavStemWriter -> writer.finish()
+                        }
+                        // finish() prijavljuje greske preko lastError, pa se MORA
+                        // procitati POSLE njega. Muxer koji je stigao do start()
+                        // ali ne do stop() ostavi fajl bez moov atoma: duzina je
+                        // > 0, pa bi provera po duzini rekla da je kes potpun i
+                        // neodsvirljiv fajl bi ostao zakesiran zauvek.
+                        val afterFinish = when (writer) {
+                            is AacStemWriter -> writer.lastError
+                            is WavStemWriter -> writer.lastError
+                            else -> null
+                        }
+                        if (afterFinish != null) {
+                            cache.clear(hash)
+                            return Result.Failed(afterFinish)
+                        }
                     }
                 } finally {
                     (writer as? java.io.Closeable)?.close()
                 }
+            }
+            // `isCancelled()` i ovde: prekid koji stigne posle poslednjeg
+            // `write` (dok se enkoderi zatvaraju) sink više ne vidi, a UI već
+            // piše „Cancelling…" — zato se poštuje do poslednjeg trenutka pre
+            // nego što keš postane potpun.
+            if (cancelled || isCancelled()) {
+                cache.clear(hash)
+                Log.i(TAG, "prekinuto posle ${(System.currentTimeMillis() - started) / 1000} s")
+                return Result.Cancelled
             }
 
             if (files.any { it.length() == 0L }) {
@@ -228,7 +271,20 @@ class MazutSeparator(private val context: Context) {
      */
     private fun threads(): Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
 
+    /**
+     * Preglasavanje niti/spinovanja iz adb-a (`--ei threads N`, `--ez spin
+     * true|false`), da se varijante mere na pravoj pesmi bez novog builda.
+     * 0 / null = podrazumevano.
+     */
+    data class OrtTuning(val threads: Int = 0, val spin: Boolean? = null)
+
     private companion object {
+        // Bez spinovanja: na 8 Elite (android-bench, 2026-12-02) 8 niti SA
+        // spinovanjem je u tri od cetiri merenja bilo ~2× sporije (4080–4954 ms
+        // po segmentu) od 8 niti bez njega (1857/2595 ms) — niti koje se vrte
+        // u cekanju otimaju jezgra onima koje racunaju. Na pravoj pesmi jos
+        // nije potvrdjeno; adb: --ez spin true vraca staro ponasanje.
+        const val SPIN = false
         const val TAG = "MazutSeparator"
         const val MODEL_NAME = "HTDemucs6sCore.onnx"
     }

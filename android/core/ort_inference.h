@@ -30,7 +30,10 @@ public:
 
     // Vraca false ako model ne postoji, ne moze da se ucita, ili ako oblici
     // ulaza/izlaza ne odgovaraju ugovoru. Razlog je u lastError().
-    bool open(const std::string& modelPath, int threads = 0);
+    // spin = da li niti ORT-ovog pool-a cekaju posao vrteci se (ORT default)
+    // ili spavaju. Podrazumevano false, isto kao aplikacija (MazutSeparator.SPIN),
+    // da e2e_test/test_device.sh mere ono sto se isporucuje.
+    bool open(const std::string& modelPath, int threads = 0, bool spin = false);
 
     bool run(const float* mag, const float* mix, float* specOut, float* timeOut) override;
 

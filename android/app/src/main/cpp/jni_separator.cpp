@@ -119,17 +119,18 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL Java_com_tarmi_mazut_NativeSeparator_nativeOpen(JNIEnv* env, jobject,
                                                                         jstring modelPath,
-                                                                        jint threads) {
+                                                                        jint threads,
+                                                                        jboolean spin) {
     const char* path = env->GetStringUTFChars(modelPath, nullptr);
     auto* ort = new mazut::OrtInference();
-    const bool ok = ort->open(path, threads);
+    const bool ok = ort->open(path, threads, spin == JNI_TRUE);
     env->ReleaseStringUTFChars(modelPath, path);
     if (!ok) {
         LOGE("nativeOpen: %s", ort->lastError().c_str());
         delete ort;
         return 0;
     }
-    LOGI("model ucitan, niti: %d", threads);
+    LOGI("model ucitan, niti: %d, spin: %d", threads, spin == JNI_TRUE);
     return reinterpret_cast<jlong>(ort);
 }
 
