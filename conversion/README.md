@@ -392,3 +392,124 @@ po pesmi nije prihvatljivo.
 
 - Već GPU-bound na `.cpuAndGPU`; dalja brzina znači sam model (ANE je mrtav).
 - Eventualno: int8 težine + fp16 račun (37 MB + brz GPU) ako treba manji app.
+
+### Prototip: prepoznavanje akorda iz stemova (`chords_dev.swift`, 2026-12-03)
+
+Samostalni macOS CLI, klasična metoda bez modela („faza 1"). Ovo je **referenca**:
+u aplikaciji je prevod `Mazut/Audio/ChordDetector.swift`, koji mora davati identičan
+izlaz (v. „U aplikaciji" niže). Svaka promena se prvo meri ovde. Kotlin dolazi posle, na
+isti način kao `TempoDetector`: prevod, pa poređenje izlaza dve verzije.
+
+> Odeljci ispod idu hronološki. **Trenutno stanje:** vokal je uključen sa težinom 0.3
+> (`Params.vocalsWeight`, isto u aplikaciji), a merni skup ima 6 pesama, prosek 78.1 %
+> (tabela „Šest anotiranih pesama" na kraju). Ranije vrednosti su istorija.
+
+```bash
+swiftc -O chords_dev.swift -o /tmp/chords_dev        # -O obavezno
+/tmp/chords_dev --synth                               # sintetika sa poznatim akordima
+/tmp/chords_dev "<App Support>/MazutStems/<hash>"     # keš aplikacije (bass.m4a …)
+/tmp/chords_dev listen_test/onnx --prefix pytorch_ --lab ref.lab --lab-out est.lab
+```
+
+Ulaz: harmonski deo = guitar + piano + other + vocals × 0.3 (`--vocals w`; do
+merenja na 6 pesama podrazumevano je bilo 0). Koren daje bas stem, a udarce drums stem. Postupak:
+
+1. Tempo, kopiran iz `TempoDetector.swift`.
+2. Udarci dinamičkim programiranjem (Ellis 2007).
+3. Štimovanje iz spektralnih vrhova.
+4. Hroma: polutonski spektar, log kompresija, beljenje ±6 polutonova, usrednjeno po udarcu.
+5. Ocena: korelacija sa šablonom koji uključuje alikvote, bonus kad bas svira ton
+   akorda (koren 1, terca ili kvinta 0.4, za obrtaje) i mali bonus za akorde iz tonaliteta.
+6. Viterbi sa kaznom za promenu akorda.
+
+Rečnik je 12 dur + 12 mol + N. Za 60 s zvuka analiza traje oko 0.05 s.
+
+Šta je izmereno:
+- **Sintetika** (96 BPM, štimovanje namerno pomereno +30 centi, obrtaj C/E, promene
+  na pola takta, tišina na kraju): **99.6 %** majmin. Tempo 96.0, štimovanje +29 centi,
+  tonalitet G dur. Prve dve greške su ispravljene:
+  - C/E je čitan kao Em, dok je bonus za bas važio samo za koren.
+  - Rep prethodnog akorda je „punio" prvi tihi udarac.
+- **Prava pesma** (`listen_test/onnx`, 60 s, nepoznata pesma, bez anotacije): blues u
+  E (E 15 udaraca, A 17, E 16), zatim C A D B Em. Nezavisna provera, dominantna klasa
+  tona u bas stemu po odsečku (numpy), se slaže: E/B, A, E/B, C, A, D, B. To je
+  provera korena, **ne i tačnosti dur/mol**.
+
+**Parametri u `Params` nisu podešeni na pravoj muzici.** Sintetika ne može da ih
+podesi, jer joj šablon sa alikvotima 1/h odgovara po konstrukciji. Sledeći korak je
+nekoliko pesama sa javnim anotacijama (Isophonics: Beatles, Queen; McGill Billboard).
+Te pesme treba razdvojiti, pustiti `--lab`, pa tek onda menjati parametre. Na
+MIREX-u klasične metode daju oko 65–75 % majmin, a neuronske oko 80–85 %.
+
+**Prvo merenje na anotiranoj pesmi** (2026-12-03): Queen, „I Want It All". Referenca je
+Isophonics, Greatest Hits II, pesma 04
+(`https://isophonics.net/files/annotations/chordlab/Queen/Greatest%20Hits%20II/04%20I%20Want%20It%20All.lab`,
+241.9 s; mp3 korisnika je 241.4 s). Stemovi su dobijeni sa
+`demucs -n htdemucs_6s --overlap 0.25` (isti model i overlap kao u aplikaciji).
+
+| podešavanje | majmin | koren |
+|---|---|---|
+| podrazumevano, `--offset 0` | 63.8 % | 66.2 % |
+| `--offset 0.3` (mp3 kasni ~0.3 s za CD-om) | **72.6 %** | 75.9 % |
+| `--offset 0.3 --vocals 0.3` | 75.1 % | 81.5 % |
+
+- **Offset je osobina snimka, ne metode.** Krivulja ima jasan vrh na 0.3 s (±1 s pada na
+  31–61 %). Pre poređenja uvek proveriti offset na nekoliko vrednosti.
+- **Vokal pomaže** jer je uvod pesme a cappella: anotacija tu ima Bm G A, a gitare i
+  bas su na −80 dBFS. Težina 0.3 je **izabrana na istoj pesmi**, pa nije dokazana. Treba je
+  proveriti na drugim pesmama pre nego što postane podrazumevana.
+- **Preostale greške:**
+  - dur/mol na istom korenu (Bm → B 7.8 s, A → Am 6 s), što bi pomogla bolja hroma;
+  - susedni akordi pomereni za udarac;
+  - akordi kraći od jednog udarca: 28.7 s od 241.9 s anotacije. Analiza po udarcu ih ne
+    može uhvatiti; trebala bi analiza po pola udarca.
+
+**Druga pesma, „Friends Will Be Friends"** (Isophonics GH II, pesma 15; mp3 248.9 s =
+anotacija 248.9 s, offset 0 sa oštrim vrhom). Od ostale četiri pesme sa GH II koje
+korisnik ima nijedna nije ista verzija kao anotirana (razlike od 20 do 80 s: singl,
+album, produžena), pa nisu merljive pomakom.
+
+| podešavanje | IWIA (offset 0.3) | FWBF |
+|---|---|---|
+| podrazumevano | 72.6 % | **79.4 %** |
+| `--vocals 0.3` | 75.1 % | 80.7 % |
+| `--vocals 0.5` | 74.7 % | 81.4 % |
+
+- **Vokal 0.3 pomaže na obe pesme** (+2.5 i +1.3). Tada je podrazumevana vrednost
+  ostala 0, jer su dve pesme bile premalo. *(Kasnije: na 6 pesama potvrđeno, sada 0.3.)*
+- **Bas mreža** (`--bass-weight` 0…1 × `--bass-inv` 0.4…1) pomera rezultat za ±2–3
+  poena, i to u suprotnim smerovima na dve pesme. Ni potpuno isključen bas ne košta više od
+  ~1 poena. Podrazumevane vrednosti (0.6 / 0.4) su na platou, pa nisu menjane.
+- **Glavna greška na FWBF su obrtaji:** A/3 → C#m (11 s), A/3 → C# (8 s), B/3 → Ebm/Eb
+  (9 s), G/5 → D (10 s). Ne dolaze od bas bonusa (bez basa su iste), nego od hrome:
+  u tim delovima harmonski stemovi zaista ističu tercu. Kod klasične metode tu je kraj,
+  a sledeća poluga bi bila bolja hroma (NNLS, Mauch 2010) ili neuronski model.
+
+**U aplikaciji (2026-12-03):** `Mazut/Audio/ChordDetector.swift` je prevod ovog prototipa,
+sa istim parametrima, a tempo i onset kriva dolaze iz `TempoDetector`-a. Provereno: fajl iz
+aplikacije preveden u CLI daje **identične** akorde kao `chords_dev` na obe Queen pesme
+(100 % međusobno, isti 72.6 / 79.4 % prema anotaciji), za 0.16 s po pesmi na Mac-u. Svaka
+promena ide prvo ovde, meri se, pa se prenosi u aplikaciju uz `ChordDetector.version += 1`.
+
+**Šest anotiranih pesama i vokal kao podrazumevan (2026-12-03).** Merni skup čine
+pesme čiji se snimak poklapa sa anotiranim (trajanje ±1 s, oštar vrh krive pomaka):
+Queen „I Want It All" (+0.3 s), „Friends Will Be Friends" (0), „Bohemian Rhapsody" (+0.1),
+„Fat Bottomed Girls" (−2.0), „You're My Best Friend" (0) i Beatles „Ob-La-Di, Ob-La-Da"
+(+2.2; fajl je bio pogrešno nazvan „Ray Conniff", ali vrh od 84 % kaže da je original).
+Isključene su obrade, kod kojih kriva pomaka nema vrh: „Bicycle Race" (orkestar,
+transponovano, 5 %), „Another One Bites the Dust" (Queen Nation, ravno 28–35 %) i
+„Let It Be" (obrada iz filma, 15 s kraća). Skript: `chords_bench.sh`.
+
+| podešavanje | prosek | IWIA | FWBF | Ob-La-Di | Bohemian | Fat Bottomed | Best Friend |
+|---|---|---|---|---|---|---|---|
+| bez vokala (stari podrazumevani) | 74.9 | 72.6 | 79.4 | 84.0 | 66.0 | 78.8 | 68.8 |
+| **`--vocals 0.3` (novi podrazumevani)** | **78.1** | 75.1 | 80.7 | 83.9 | 73.7 | 83.0 | 72.3 |
+| `--vocals 0.5` | 78.3 | 74.7 | 81.4 | 84.2 | 73.9 | 82.7 | 72.8 |
+| `--switch 0.15` / `0.35` | 74.6 / 74.3 | | | | | | |
+| `--bass-weight 0` | 73.8 | | | | | | |
+| `--bass-weight 1 --bass-inv 0.7` | 74.7 | | | | | | |
+
+Vokal 0.3 je izabran na IWIA **pre** ostalih pesama, a na četiri nove je potvrđen
+(+7.7, +4.2, +3.5, ±0). 0.5 je u granicama šuma, pa je ostala unapred izabrana vrednost.
+Kazna za promenu i bas su na platou. Aplikacija: `ChordDetector.version = 2`, a izlaz je
+identičan prototipu na svih šest pesama.

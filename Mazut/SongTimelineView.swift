@@ -3,7 +3,8 @@
 //  Mazut
 //
 //  Player timeline: time ruler with the A–B loop region on top, the song's
-//  waveform below, and the playhead. Red accent + grays (app palette).
+//  chords (ChordDetector) under it, the waveform below, and the playhead.
+//  Red accent + grays (app palette).
 //
 //  Gestures
 //  - The loop shows only as a tint + edge lines over the waveform (no bar in
@@ -16,6 +17,9 @@
 //    commits once on release (one transport restart).
 //  - Waveform: tap → seek. Drag → scrub at 1× (whole song visible); when
 //    zoomed, drag pans, and grabbing the playhead itself scrubs.
+//  - Chord lane: tap a chord → seek to where it starts. Drags behave as on the
+//    waveform (scrub at 1×, pan when zoomed); a chord's name is shown only where
+//    its box is wide enough.
 //  - Pinch anywhere → zoom (anchored under the fingers), from the whole song
 //    down to `minSpan` seconds. When zoomed, the view follows the playhead
 //    while playing, unless the user panned away (resumes once the playhead
@@ -28,8 +32,11 @@ struct SongTimelineView: View {
     let engine: StemMixerEngine
     /// Loudness levels from `Waveform` (nil while being built → flat line).
     let levels: [UInt8]?
+    /// Chords of the song (nil while being analysed → empty lane).
+    let chords: ChordTrack?
 
     private let rulerHeight: CGFloat = 24
+    private let chordHeight: CGFloat = 22
     private let waveHeight: CGFloat = 72
     /// Shortest visible span at maximum zoom (seconds).
     private let minSpan: TimeInterval = 4
@@ -74,6 +81,11 @@ struct SongTimelineView: View {
                     .frame(height: rulerHeight)
                     .contentShape(Rectangle())
                     .gesture(rulerGesture(width: width))
+                chordLane(width: width)
+                    .frame(height: chordHeight)
+                    .contentShape(Rectangle())
+                    .gesture(waveGesture(width: width) { x in seekToChord(at: x, width: width) })
+                    .accessibilityHidden(true)   // CurrentChordView reads the chord out
                 waveform(width: width)
                     .frame(height: waveHeight)
                     .contentShape(Rectangle())
@@ -91,7 +103,7 @@ struct SongTimelineView: View {
             .onChange(of: engine.currentTime) { _, t in followPlayhead(t) }
             .onChange(of: engine.duration) { _, _ in span = nil; visibleStart = 0 }
         }
-        .frame(height: rulerHeight + waveHeight)
+        .frame(height: rulerHeight + chordHeight + waveHeight)
         .clipped()
     }
 
@@ -219,6 +231,39 @@ struct SongTimelineView: View {
         }
     }
 
+    /// One rounded box per chord; the one playing now is filled red. Names that
+    /// don't fit are left out (zoom in to read them).
+    private func chordLane(width: CGFloat) -> some View {
+        Canvas { ctx, size in
+            guard let chords else { return }
+            let current = chords.index(at: engine.currentTime)
+            let viewEnd = visibleStart + visibleSpan
+            for (i, seg) in chords.chords.enumerated()
+            where seg.root != nil && seg.end > visibleStart && seg.start < viewEnd {
+                let x0 = max(0, x(for: seg.start, width: width))
+                let x1 = min(size.width, x(for: seg.end, width: width))
+                let rect = CGRect(x: x0 + 0.5, y: 2, width: max(0, x1 - x0 - 1), height: size.height - 4)
+                let isNow = i == current
+                ctx.fill(Path(roundedRect: rect, cornerRadius: 3),
+                         with: .color(isNow ? Color.accentColor : Color.gray.opacity(0.2)))
+                let label = ctx.resolve(Text(chords.name(of: seg))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isNow ? Color.white : Color.primary))
+                let textWidth = label.measure(in: CGSize(width: CGFloat.infinity, height: size.height)).width
+                if textWidth + 6 <= rect.width {
+                    ctx.draw(label, at: CGPoint(x: rect.minX + 3, y: rect.midY), anchor: .leading)
+                }
+            }
+        }
+    }
+
+    private func seekToChord(at x: CGFloat, width: CGFloat) {
+        guard let chords, let i = chords.index(at: time(at: x, width: width)),
+              chords.chords[i].root != nil else { return }
+        engine.seek(to: chords.chords[i].start)
+        follow = true
+    }
+
     @ViewBuilder private var zoomResetButton: some View {
         if isZoomed {
             Button {
@@ -232,7 +277,7 @@ struct SongTimelineView: View {
                     .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .padding(.top, rulerHeight + 4)
+            .padding(.top, rulerHeight + chordHeight + 4)
             .padding(.trailing, 4)
             .accessibilityLabel("Show whole song")
         }
@@ -240,7 +285,9 @@ struct SongTimelineView: View {
 
     // MARK: - Gestures
 
-    private func waveGesture(width: CGFloat) -> some Gesture {
+    /// `onTap`: what a tap at x does (default: seek there; the chord lane seeks to
+    /// the start of the chord under the finger instead).
+    private func waveGesture(width: CGFloat, onTap: ((CGFloat) -> Void)? = nil) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
                 waveDragStart = v.startLocation
@@ -266,8 +313,10 @@ struct SongTimelineView: View {
                 if v.startLocation == swallowedWaveStart { swallowedWaveStart = nil; return }
                 guard pinchStart == nil else { return }
                 switch waveDrag {
-                case .pending:
-                    engine.seek(to: time(at: v.location.x, width: width))   // tap
+                case .pending:   // tap
+                    if let onTap { onTap(v.location.x) } else {
+                        engine.seek(to: time(at: v.location.x, width: width))
+                    }
                     follow = true
                 case .scrub:
                     engine.endScrub(at: time(at: v.location.x, width: width))

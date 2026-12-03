@@ -235,12 +235,38 @@ struct CircleOfFifthsView: View {
 
 // MARK: - Wheel
 
-private struct FifthsWheel: View {
+/// A spot on the wheel: position clockwise from the top (C / Am = 0) and ring.
+struct WheelSpot: Equatable {
+    let index: Int
+    let minor: Bool
+
+    init(index: Int, minor: Bool) {
+        self.index = index
+        self.minor = minor
+    }
+
+    /// The spot of a major or minor chord/key on this pitch class (0 = C). Majors
+    /// are a fifth (7 semitones) apart round the wheel, and 7 · 7 ≡ 1 (mod 12),
+    /// so ×7 turns a pitch class into its position; a minor sits inside its
+    /// relative major, three semitones up.
+    init(pitchClass pc: Int, minor: Bool) {
+        self.minor = minor
+        index = ((minor ? pc + 3 : pc) * 7) % 12
+    }
+}
+
+/// The wheel itself. In the Learning tab it shows a key the user taps; the
+/// player (ChordWheelSheet) also passes the chord playing now (filled) and the
+/// next one (outlined), and the song's key is then only tinted.
+struct FifthsWheel: View {
     let position: Int
     let isMinor: Bool
     /// Degrees; the wheel turns so the chosen key sits at the top.
     let rotation: Double
-    let select: (Int, Bool) -> Void
+    /// Tap on a spot; nil = the wheel only displays.
+    var select: ((Int, Bool) -> Void)? = nil
+    var current: WheelSpot? = nil
+    var next: WheelSpot? = nil
 
     private static let outer: ClosedRange<CGFloat> = 0.68...1.0
     private static let inner: ClosedRange<CGFloat> = 0.40...0.68
@@ -274,11 +300,18 @@ private struct FifthsWheel: View {
     }
 
     /// Lit if it is one of the key's six chords: the chosen spot and its two
-    /// neighbours, outside and inside. The tonic itself is brightest.
+    /// neighbours, outside and inside. The tonic itself is brightest — unless a
+    /// chord is playing (player), which then is, with the tonic a step dimmer.
     private func fill(_ i: Int, minor: Bool) -> Color {
-        if i == position && minor == isMinor { return .accentColor }
+        if isLit(i, minor: minor) { return .accentColor }
+        if current != nil && i == position && minor == isMinor { return Color.accentColor.opacity(0.55) }
         let distance = min((i - position + 12) % 12, (position - i + 12) % 12)
         return distance <= 1 ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.07)
+    }
+
+    private func isLit(_ i: Int, minor: Bool) -> Bool {
+        if let current { return current == WheelSpot(index: i, minor: minor) }
+        return i == position && minor == isMinor
     }
 
     private func sector(_ i: Int, ring: ClosedRange<CGFloat>, minor: Bool) -> some View {
@@ -286,7 +319,13 @@ private struct FifthsWheel: View {
             .fill(fill(i, minor: minor))
             .overlay(WheelSector(index: i, inner: ring.lowerBound, outer: ring.upperBound)
                 .stroke(Color.black.opacity(0.35), lineWidth: 1))
-            .onTapGesture { select(i, minor) }
+            .overlay {
+                if next == WheelSpot(index: i, minor: minor) {
+                    WheelSector(index: i, inner: ring.lowerBound, outer: ring.upperBound)
+                        .stroke(Color.accentColor, lineWidth: 3)
+                }
+            }
+            .onTapGesture { select?(i, minor) }
     }
 
     private func label(_ i: Int, minor: Bool, radius: CGFloat, center: CGPoint) -> some View {
@@ -296,7 +335,7 @@ private struct FifthsWheel: View {
         let names = minor ? KeyTheory.minors : KeyTheory.majors
         let alternate = (minor ? KeyTheory.minorAlternates : KeyTheory.majorAlternates)[i]
         let suffix = minor ? "m" : ""
-        let lit = i == position && minor == isMinor
+        let lit = isLit(i, minor: minor)
         return VStack(spacing: 0) {
             Text(KeyTheory.pretty(names[i]) + suffix)
                 .font(minor ? .subheadline.weight(.semibold) : .title3.bold())

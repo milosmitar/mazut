@@ -98,6 +98,16 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    a tint over the waveform, growing A→playhead between "Set A" and "Set B"); dragging on
    the ruler creates/resizes/moves the loop — a local draft, committed once via
    `engine.setLoopRegion` on release.
+   Chords: `ChordDetector` (`Mazut/Audio/`; classic chroma + bass + beat-synchronous Viterbi,
+   12 major/minor + no chord) runs once per song in the background and is cached as
+   `<hash>/chords-v1.json` (`ChordStore`, recomputed when `ChordDetector.version` changes).
+   Shown as a chord lane in `SongTimelineView` (tap = seek to the chord) and as the
+   current/next chord in `CurrentChordView`, whose circle button opens `ChordWheelSheet` — the
+   Learning tab's `FifthsWheel` turned to the song's key, the playing chord filled and the
+   next one outlined (`WheelSpot(pitchClass:minor:)` maps a chord to its spot). It is a port of `conversion/chords_dev.swift`,
+   where the parameters are tuned and scored against Isophonics annotations — change the
+   prototype first, measure, then copy into the app and bump `version`; the two must give
+   identical output (checked by compiling the app's file into a CLI harness).
 5. `ContentView` — single SwiftUI view: library list, file importer, transport, stem mixer.
 6. `Mazut/Learning/` — the "Learning" tab: user-created folders of lesson clips, each a local
    video (picked via `PhotosPicker`, copied into the library's `Media/` folder)

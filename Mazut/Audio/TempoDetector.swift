@@ -67,8 +67,14 @@ nonisolated enum TempoDetector {
 
         let hop = 128
         let env = onsetEnvelope(signal, hop: hop)
-        guard env.count > 1000, !Task.isCancelled else { return nil }   // < ~6 s of audio
-        let frameRate = rate / Double(hop)
+        guard !Task.isCancelled else { return nil }
+        return tempo(envelope: env, frameRate: rate / Double(hop))
+    }
+
+    /// Tempo of an onset envelope (from `onsetEnvelope`) at `frameRate` frames/s.
+    /// Shared with ChordDetector, which needs the beats too, not just the BPM.
+    static func tempo(envelope env: [Float], frameRate: Double) -> Double? {
+        guard env.count > 1000 else { return nil }   // < ~6 s of audio
 
         // Whole song: picks the octave (and is the answer for short songs).
         guard let global = bestTempo(env[...], frameRate: frameRate, range: searchRange)
@@ -97,7 +103,7 @@ nonisolated enum TempoDetector {
     // MARK: - Audio
 
     /// File → mono at half the file's sample rate ((L+R)/2, pairs averaged).
-    private static func readMono(_ url: URL) -> ([Float], Double)? {
+    static func readMono(_ url: URL) -> ([Float], Double)? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let format = file.processingFormat
         let chunk: AVAudioFrameCount = 1 << 18
@@ -131,7 +137,7 @@ nonisolated enum TempoDetector {
 
     // MARK: - Onset envelope
 
-    private static func onsetEnvelope(_ x: [Float], hop: Int) -> [Float] {
+    static func onsetEnvelope(_ x: [Float], hop: Int) -> [Float] {
         let n = 512, log2n = vDSP_Length(9), bins = n / 2
         guard x.count > n, let setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else { return [] }
         defer { vDSP_destroy_fftsetup(setup) }

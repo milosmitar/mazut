@@ -117,6 +117,9 @@ struct ContentView: View {
     @State private var shuffleEnabled = false
     /// Waveform of the current song for the timeline (nil while being built).
     @State private var waveformLevels: [UInt8]?
+    /// Chords of the current song (ChordDetector), nil while analysing / unknown.
+    @State private var chordTrack: ChordTrack?
+    @State private var chordTask: Task<Void, Never>?
     @State private var waveformTask: Task<Void, Never>?
     /// Short hint under the loop controls (e.g. why "Set B" was refused).
     @State private var loopHint: String?
@@ -1208,6 +1211,9 @@ struct ContentView: View {
         tempoTask = nil   // else a stale task keeps "detecting…" up
         waveformTask?.cancel()
         waveformLevels = nil
+        chordTask?.cancel()
+        chordTask = nil
+        chordTrack = nil
         engine.unload()
         // Leaving the player silences the metronome (started there for the song).
         if metronome.isRunning {
@@ -1466,7 +1472,10 @@ struct ContentView: View {
     /// through while animating.
     private var transportHeader: some View {
         VStack(spacing: 10) {
-            SongTimelineView(engine: engine, levels: waveformLevels)
+            SongTimelineView(engine: engine, levels: waveformLevels, chords: chordTrack)
+            if let chordTrack, chordTrack.chords.contains(where: { $0.root != nil }) {
+                CurrentChordView(engine: engine, track: chordTrack)
+            }
 
             HStack(spacing: 22) {
                 Button {
@@ -1742,6 +1751,7 @@ struct ContentView: View {
         tempoTask = nil   // else a stale task keeps "detecting…" up
         guard let id = nowPlayingID else { return }
         loadWaveform(songID: id, stems: songStems)
+        loadChords(songID: id, stems: songStems)
         let saved = PracticeStore.load(songID: id)
         engine.setRate(saved.rate ?? 1)
         storedLoop = saved.abLoop
@@ -1800,6 +1810,34 @@ struct ContentView: View {
             guard !Task.isCancelled, nowPlayingID == id else { return }
             waveformLevels = levels
             waveformTask = nil
+        }
+    }
+
+    /// Chords: cached file from this detector version, or analysed in the
+    /// background (~0.2 s in Release) and cached. A song analysed without chords
+    /// is cached too (empty), so it isn't re-analysed on every open; a failed or
+    /// cancelled analysis (nil) is not, so the next open tries again.
+    private func loadChords(songID id: String, stems songStems: [StemKind: URL]) {
+        chordTask?.cancel()
+        chordTrack = nil
+        chordTask = Task {
+            let work = Task.detached(priority: .utility) { () -> ChordTrack? in
+                if let cached = ChordStore.load(songID: id), cached.version == ChordDetector.version {
+                    return cached
+                }
+                guard let track = ChordDetector.detect(stems: songStems), !Task.isCancelled
+                else { return nil }
+                ChordStore.save(track, songID: id)
+                return track
+            }
+            let track = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            guard !Task.isCancelled, nowPlayingID == id else { return }
+            chordTrack = track
+            chordTask = nil
         }
     }
 
