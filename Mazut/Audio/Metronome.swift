@@ -617,10 +617,8 @@ final class Metronome {
 
     private func configureSession() {
         guard !sessionOwnedExternally else { return }   // the coach needs .playAndRecord
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
-        #endif
+        // Asynchronous on iOS 27+; if the engine starts first, its start()
+        // activates the session itself.
+        AudioSessionHandoff.activatePlayback { _ in }
     }
 }

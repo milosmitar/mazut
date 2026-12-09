@@ -78,6 +78,8 @@ class MainActivity : ComponentActivity() {
     private val startTab = mutableStateOf<Int?>(null)
     /** `--es learn chords|circle|scales|notes`: otvori tu vežbu u tabu Learning. */
     private val startDrill = mutableStateOf<String?>(null)
+    /** `--es song <deo imena ili heša>`: otvori pesmu iz keša (bez razdvajanja). */
+    private val startSong = mutableStateOf<String?>(null)
     /** `--ez notesstart true`: „Find the Note“ odmah počne rundu (Start se ne može dodirnuti). */
     private val notesAutoStart = mutableStateOf(false)
     private val prefs by lazy { getSharedPreferences("mazut", Context.MODE_PRIVATE) }
@@ -110,6 +112,7 @@ class MainActivity : ComponentActivity() {
                     practiceTest = practiceTest,
                     startTab = startTab,
                     startDrill = startDrill,
+                    startSong = startSong,
                     notesAutoStart = notesAutoStart.value,
                 )
             }
@@ -181,6 +184,12 @@ class MainActivity : ComponentActivity() {
             startTab.value = TAB_LEARNING
             startDrill.value = it
         }
+        intent.getStringExtra("song")?.let { startSong.value = it }
+        // Akordi: `--es chordsheet wheel|edit` otvara prozor (dugme/dugi pritisak
+        // se ne mogu dodirnuti), `--ez chordtest true` proverava ispravku i povratak.
+        intent.getStringExtra("chordsheet")?.let { ChordSession.devSheet = it }
+        if (intent.getBooleanExtra("chordtest", false)) ChordSession.devTest = true
+        if (intent.getBooleanExtra("rechord", false)) ChordSession.forceOnce = true
         if (intent.hasExtra("notesstart")) notesAutoStart.value = intent.getBooleanExtra("notesstart", false)
         intent.getStringExtra("decodetest")?.let { runDecodeTest(it) }
         if (intent.hasExtra("bpm")) Metronome.updateBpm(intent.getIntExtra("bpm", 120))
@@ -255,6 +264,7 @@ private fun MazutApp(
     practiceTest: Boolean,
     startTab: MutableState<Int?>,
     startDrill: MutableState<String?>,
+    startSong: MutableState<String?>,
     notesAutoStart: Boolean,
 ) {
     val context = LocalContext.current
@@ -307,18 +317,12 @@ private fun MazutApp(
     var autoAdvance by remember { mutableStateOf(false) }
     var playbackDelay by remember { mutableStateOf(0) }
 
-    /**
-     * `restoreLoop`: petlja pesme se vraća (i dalje čuva) samo kad je korisnik
-     * sam izabrao pesmu — dodir u biblioteci, ručno sledeća/prethodna van
-     * plejliste, sveže razdvajanje. Plejlista i pesme na koje je aplikacija
-     * sama prešla počinju bez nje (iOS `persistLoop`).
-     */
+    /** Petlja pesme se uvek vraća isključena — vidi `PracticeSession.restore`. */
     fun openSong(
         song: CachedSong,
         play: Boolean,
         newQueue: List<CachedSong> = queue,
         advance: Boolean = autoAdvance,
-        restoreLoop: Boolean = !advance,
     ) {
         // Pesma koja odlazi: sačuvaj joj brzinu i petlju odmah. Ekran plejera
         // čuva tek 0.5 s posle poslednje izmene, a promena pesme taj čekajući
@@ -333,7 +337,8 @@ private fun MazutApp(
         autoAdvance = advance
         open = song
         player = p
-        PracticeSession.restore(context, p, song.stems, persistLoop = restoreLoop)
+        PracticeSession.restore(context, p, song.stems)
+        ChordSession.open(song.stems)
         if (play) p.play()
     }
 
@@ -341,6 +346,7 @@ private fun MazutApp(
         player?.let { PracticeSession.save(it) }
         player?.pause()
         PracticeSession.close()
+        ChordSession.close()
         PlayerHolder.release()
         player = null
         open = null
@@ -370,6 +376,15 @@ private fun MazutApp(
             is SeparationBus.State.Failed -> failure = s.message
             else -> {}
         }
+    }
+
+    // `--es song …` (adb): otvori pesmu iz keša po delu imena ili heša.
+    LaunchedEffect(startSong.value, songs) {
+        val want = startSong.value?.lowercase() ?: return@LaunchedEffect
+        val song = songs.firstOrNull { it.id.startsWith(want) || it.display.lowercase().contains(want) }
+            ?: return@LaunchedEffect
+        startSong.value = null
+        openSong(song, play = autoPlay, newQueue = SongLibrary.sorted(songs, sort), advance = false)
     }
 
     // Rotacija (ili ubijena pa vraćena Activity): plejer živi u procesu i dalje
@@ -517,7 +532,7 @@ private fun MazutApp(
                     onNext = {
                         if (shuffle) {
                             queue.filter { it.id != song.id }.randomOrNull()
-                                ?.let { openSong(it, play = true, restoreLoop = false) }
+                                ?.let { openSong(it, play = true) }
                         } else if (index >= 0 && index < queue.size - 1) {
                             openSong(queue[index + 1], play = true)
                         }
@@ -545,8 +560,7 @@ private fun MazutApp(
                     // Pauza se prekida sama: ručna radnja menja ključeve ovog
                     // efekta, pa Compose otkaže korutinu dok čeka.
                     if (playbackDelay > 0) delay(playbackDelay * 1000L)
-                    // Aplikacija je sama prešla — bez petlje (vidi `openSong`).
-                    openSong(next, play = true, restoreLoop = false)
+                    openSong(next, play = true)
                 }
             }
         }

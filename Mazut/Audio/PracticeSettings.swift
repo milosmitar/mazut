@@ -3,8 +3,8 @@
 //  Mazut
 //
 //  Per-song practice settings — playback speed, tempo and the A–B loop.
-//  The loop is restored only when the song is opened from the library; a song
-//  opened from a playlist starts without it (and doesn't overwrite it), so a
+//  The loop is saved and restored wherever the song is opened from, but always
+//  restored switched off — it repeats only once the user turns it on, so a
 //  practice loop never traps playlist playback.
 //  Stored as practice.json inside the song's cache folder
 //  (<Application Support>/MazutStems/<hash>/), so it follows the song's
@@ -33,7 +33,8 @@ nonisolated struct PracticeSettings: Codable, Equatable {
         var start: Double
         /// B in seconds (nil = "Set A" pressed, B not yet).
         var end: Double?
-        /// Whether the loop was repeating (nil = off).
+        /// Whether the loop was repeating (nil = off). Still written, but iOS
+        /// ignores it on restore (a loop always comes back off).
         var enabled: Bool?
     }
 

@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.onNodeWithTag
@@ -42,8 +43,9 @@ class SongTimelineTest {
     private fun show() = rule.setContent {
         Box(Modifier.fillMaxWidth().testTag("timeline")) {
             SongTimeline(
+                songKey = "test",
                 duration = 100.0,
-                position = 0.0,
+                position = { 0.0 },
                 levels = null,
                 loopStart = a,
                 loopEnd = b,
@@ -127,5 +129,30 @@ class SongTimelineTest {
         rule.waitForIdle()
         near(60.0, seekedTo)
         assertNull(a)
+    }
+
+    /**
+     * Zum dva prsta oko sredine, 4× (100 s → 25 s, prikaz 37.5–62.5 s): dodir na
+     * 70 % širine traži unutar prikaza (~55 s), ne 70 s cele pesme. Glava je na
+     * 0 s, van prikaza, pa praćenje ne pomera prikaz pre dodira.
+     */
+    @Test fun pinchZoomsAndTapSeeksInsideView() {
+        show()
+        rule.onNodeWithTag("timeline").performTouchInput {
+            val y = (24 + 36).dp.toPx()
+            val c = width * 0.5f
+            val d0 = width * 0.05f
+            val d1 = width * 0.20f
+            // pinch(start0, end0, start1, end1): svaki prst od svog početka do svog kraja.
+            pinch(Offset(c - d0, y), Offset(c - d1, y), Offset(c + d0, y), Offset(c + d1, y),
+                durationMillis = 400)
+        }
+        rule.waitForIdle()
+        assertNull(seekedTo)                     // zum ne traži
+        rule.onNodeWithTag("timeline").performTouchInput {
+            click(Offset(width * 0.70f, (24 + 36).dp.toPx()))
+        }
+        rule.waitForIdle()
+        near(55.0, seekedTo)
     }
 }

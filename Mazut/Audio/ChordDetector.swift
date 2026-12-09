@@ -46,6 +46,59 @@ nonisolated struct ChordTrack: Codable, Equatable {
         /// Pitch class of the root (0 = C); nil = no chord (silence, drums only).
         var root: Int?
         var minor: Bool
+        /// Set by the user (chord-edits.json), not the detector. Optional: absent in
+        /// chords-v1.json.
+        var edited: Bool?
+
+        /// Same chord (root and quality), regardless of where or who set it.
+        func sameChord(as other: Segment) -> Bool {
+            root == other.root && (root == nil || minor == other.minor)
+        }
+    }
+
+    /// The detected chords with the user's corrections laid over them: each edit
+    /// replaces whatever is under it in its time range. Applied in the order they
+    /// were saved, so where two overlap the newer one wins. Edits are stored apart
+    /// from detection, so they survive a re-analysis by a newer detector version.
+    func applying(_ edits: [Segment]) -> ChordTrack {
+        guard !edits.isEmpty else { return self }
+        var segments = chords
+        for edit in edits {
+            var out: [Segment] = []
+            for s in segments {
+                if s.end <= edit.start || s.start >= edit.end { out.append(s); continue }
+                if s.start < edit.start { var left = s; left.end = edit.start; out.append(left) }
+                if s.end > edit.end { var right = s; right.start = edit.end; out.append(right) }
+            }
+            var e = edit
+            e.edited = true
+            out.append(e)
+            segments = out.sorted { $0.start < $1.start }
+        }
+        // Neighbours that ended up the same chord (and both detected or both edited) become one.
+        var merged: [Segment] = []
+        for s in segments {
+            if let last = merged.last, last.sameChord(as: s), last.edited == s.edited,
+               abs(last.end - s.start) < 1e-6 {
+                merged[merged.count - 1].end = s.end
+            } else {
+                merged.append(s)
+            }
+        }
+        return ChordTrack(version: version, key: key, chords: merged)
+    }
+
+    /// `edits` with the time range [start, end) cut out of them: an edit inside it
+    /// goes, one across its edge keeps the part outside. Used both before saving
+    /// a new edit (so stored edits never overlap) and to go back to detection.
+    static func edits(_ edits: [Segment], without start: Double, _ end: Double) -> [Segment] {
+        var out: [Segment] = []
+        for e in edits {
+            if e.end <= start || e.start >= end { out.append(e); continue }
+            if e.start < start { var left = e; left.end = start; out.append(left) }
+            if e.end > end { var right = e; right.start = end; out.append(right) }
+        }
+        return out
     }
 
     /// Index of the segment playing at `time` (binary search), nil outside.
@@ -78,6 +131,9 @@ nonisolated struct ChordTrack: Codable, Equatable {
         spell(key % 12) + (key >= 12 ? " minor" : " major")
     }
 
+    /// A root's name as this song's key writes it ("F♯", "B♭").
+    func rootName(_ pc: Int) -> String { spell(pc) }
+
     private func spell(_ pc: Int) -> String {
         // Relative major's tonic decides: G D A E B F♯ write sharps, F B♭ E♭ A♭ D♭ flats.
         let major = key < 12 ? key : (key % 12 + 3) % 12
@@ -95,6 +151,26 @@ nonisolated struct ChordTrack: Codable, Equatable {
 
 nonisolated enum ChordStore {
     private static let fileName = "chords-v1.json"
+    /// The user's corrections, kept apart from detection (see ChordTrack.applying).
+    private static let editsFileName = "chord-edits.json"
+
+    static func loadEdits(songID: String) -> [ChordTrack.Segment] {
+        guard let dir = StemCache.existingDirectory(for: songID),
+              let data = try? Data(contentsOf: dir.appendingPathComponent(editsFileName)),
+              let edits = try? JSONDecoder().decode([ChordTrack.Segment].self, from: data)
+        else { return [] }
+        return edits
+    }
+
+    static func saveEdits(_ edits: [ChordTrack.Segment], songID: String) {
+        guard let dir = StemCache.existingDirectory(for: songID) else { return }
+        let url = dir.appendingPathComponent(editsFileName)
+        if edits.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+        } else if let data = try? JSONEncoder().encode(edits) {
+            try? data.write(to: url)
+        }
+    }
 
     static func load(songID: String) -> ChordTrack? {
         guard let dir = StemCache.existingDirectory(for: songID),

@@ -84,27 +84,33 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    `currentFrame()` folds elapsed frames back into the loop. Never build start times from
    **`outputNode` sample time** — it diverges from the players' timeline once speed ≠ 100 %. Speed
    and the A–B loop persist per song in `<hash>/practice.json` (`PracticeStore`). The loop
-   (`abLoop`) is restored — an enabled one jumps to A — only when the user picked the song
-   (library tap, next/previous in the library, fresh separation). Playlist playback and songs
-   the app advanced to by itself (shuffle) get `persistLoop == false`: no saved loop, loop
-   edits not saved, so a practice loop never traps playback. The
+   (`abLoop`) is saved and restored wherever the song was opened from (library, playlist,
+   shuffle), but always restored **switched off** (the file's `enabled` is ignored): it
+   repeats only once the user taps the loop button, so a practice loop never traps playlist
+   playback (both platforms, since 2026-12). The
    metronome follows the speed via `Metronome.tempoScale` (= `engine.rate`; `bpm` stays the
    song's original tempo). On opening a song the metronome is set to its tempo:
    `TempoDetector` (drums-stem onset autocorrelation, vDSP; run once per song in the
    background, cached as `detectedBPM` in `practice.json`); a tempo the user sets in the
    player is saved as that song's `bpm` and wins. The Metronome tab's own BPM is restored
    when leaving the player. The player's scrubber is `SongTimelineView` (time ruler +
-   waveform from `Waveform` cached as `<hash>/waveform-v1.bin`, pinch zoom; the loop is only
+   waveform from `Waveform` cached as `<hash>/waveform-v1.bin`, pinch zoom — by default
+   zoomed so the median chord box fits its name, playhead held at ⅓ of the width so the
+   coming chords stay in view (drawn per display frame from `engine.displayTime()`, which
+   extrapolates past render-buffer steps — `currentTime` alone made the scroll judder); the loop is only
    a tint over the waveform, growing A→playhead between "Set A" and "Set B"); dragging on
    the ruler creates/resizes/moves the loop — a local draft, committed once via
    `engine.setLoopRegion` on release.
    Chords: `ChordDetector` (`Mazut/Audio/`; classic chroma + bass + beat-synchronous Viterbi,
    12 major/minor + no chord) runs once per song in the background and is cached as
    `<hash>/chords-v1.json` (`ChordStore`, recomputed when `ChordDetector.version` changes).
-   Shown as a chord lane in `SongTimelineView` (tap = seek to the chord) and as the
-   current/next chord in `CurrentChordView`, whose circle button opens `ChordWheelSheet` — the
+   Shown as a chord lane in `SongTimelineView` (tap = seek to the chord). A circle button in
+   the timeline's bottom-right corner opens `ChordWheelSheet` — the
    Learning tab's `FifthsWheel` turned to the song's key, the playing chord filled and the
-   next one outlined (`WheelSpot(pitchClass:minor:)` maps a chord to its spot). It is a port of `conversion/chords_dev.swift`,
+   next one outlined (`WheelSpot(pitchClass:minor:)` maps a chord to its spot). A long-press
+   on a chord in the lane (or a tap on the chord's name in `ChordWheelSheet`) opens `ChordEditSheet` to correct it (this stretch or every stretch with the
+   same chord); corrections live in `<hash>/chord-edits.json`, apart from detection, and
+   `ChordTrack.applying(_:)` lays them over it — so they survive a detector version bump. It is a port of `conversion/chords_dev.swift`,
    where the parameters are tuned and scored against Isophonics annotations — change the
    prototype first, measure, then copy into the app and bump `version`; the two must give
    identical output (checked by compiling the app's file into a CLI harness).
@@ -170,6 +176,14 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
   SwiftUI re-runs the `ContentView` initializer (e.g. on lock/background), so a plain
   `@State … = StemMixerEngine()` creates throwaway instances that re-point the bridges at an
   empty engine — lock-screen buttons then silently do nothing.
+- **Audio session calls go through `AudioSessionHandoff`.** `setCategory`/`setActive` block the
+  main thread (Thread Performance Checker flags them), so `activatePlayback` skips a category
+  already set and a session already active (`isActive`, cleared on interruptions, media reset
+  and returning to the foreground idle; a stale async activation is dropped by `generation`),
+  and activates asynchronously on iOS 27+. `StemMixerEngine.play()` therefore starts in the
+  completion: `isStarting` until then, and pause/stop/load drop a pending start (`playRequest`).
+  Anything deciding whether a song is sounding checks `isPlaying || isStarting`.
+  Don't add a bare `setActive(true)` to a play path.
 - **`UIBackgroundModes`/`NSSupportsLiveActivities` live in the partial `Mazut/Info.plist`**,
   merged with the generated plist. `INFOPLIST_KEY_UIBackgroundModes` as a build setting is
   silently ignored by Xcode — don't "simplify" back to it. Both Info.plist files are excluded
@@ -215,6 +229,9 @@ android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 ca
   TempoDetector       song BPM from the drums stem      ≙ TempoDetector.swift
   SongLibrary         meta.json per song → the library list ≙ StemCache.library()
   Waveform            waveform-v1.bin (RMS, 1 byte/bucket) ≙ Waveform.swift
+  ChordDetector       chords per beat, line-for-line port ≙ ChordDetector.swift
+  ChordTrack          ChordTrack + ChordStore (chords-v1.json, chord-edits.json)
+  ChordSession        the open song's chords: background analysis, cache, edits
   Playlists           playlists.json, same schema as iOS Playlist.swift
   Metronome           click / drum grooves, ported from Metronome.swift (no timing check)
   Learning            MazutLearning/folders.json, same schema as iOS LearningStore
@@ -226,7 +243,8 @@ android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 ca
                       LibraryScreen (song list), PlaylistsScreen, MetronomeScreen,
                       AddToPlaylistSheet, PlayerScreen (timeline + 6 faders),
                       LearningScreen (folders + YouTube links), LearningKit,
-                      ChordsScreen, CircleOfFifthsScreen, ScalesScreen, NoteTrainerScreen
+                      ChordsScreen, CircleOfFifthsScreen, ScalesScreen, NoteTrainerScreen,
+                      ChordSheets (circle of fifths + chord correction from the player)
   MainActivity        four tabs, the player over them, the queue, the adb switches
   ./run.sh            build + install + push the model + launch + follow the log
   src/androidTest/    Compose UI tests (timeline gestures) — see "Playback"
@@ -332,7 +350,8 @@ wherever a block doesn't continue the previous one), so the screen jumps to A ex
 when A is heard. Seeks are now sample-exact (`StemReader.seekTo`: seek 100 ms early, drop
 decoded output by presentation time) — `SEEK_TO_CLOSEST_SYNC` was up to 23 ms off, which
 made A drift. Per-song state lives in `practice.json` (same JSON as iOS `PracticeSettings`)
-via `PracticeSession` (process-level, like `PlayerHolder`); same `persistLoop` rule as iOS.
+via `PracticeSession` (process-level, like `PlayerHolder`); same loop rule as iOS (always
+saved, always restored off).
 `TempoDetector.kt` is a port of the Swift one (same `VERSION`); on the test song Kotlin
 97.16 vs Swift 97.21 BPM. ~6.5 s on the G99 (Swift on a Mac: 0.07 s); it was 17 s, 94 % of
 it decoding: the system AAC decoder costs **~0.9 ms per `queueInputBuffer`** (one per
@@ -365,8 +384,32 @@ Without `android.injected.androidTest.leaveApksInstalledAfterRun=true` (in
 data: the separated-song cache, `practice.json` and the model in `Android/data`. That
 happened once (2026-12-01) and the phone's library was lost.
 
-Not in this version: timeline zoom,
-the timing check, the Learning tab's video/photo/document items, and background playback/MediaSession.
+Timeline zoom (pinch, playhead at ⅓, smooth follow per frame), ±5 s skip buttons with
+hold-repeat, and chords: `ChordDetector.kt` is a line-for-line port of the Swift detector
+(same `VERSION`, same `chords-v1.json`/`chord-edits.json` via `ChordTrack.kt`/`ChordStore`),
+run once per song in the background by `ChordSession` (process-level, like `PracticeSession`).
+Chord lane in the timeline (tap = seek, long-press = `ChordEditSheet`), default zoom from the
+median chord length, circle-of-fifths button → `ChordWheelSheet` (`FifthsWheel` with
+current/next). Parity with iOS: `conversion/chords_parity.sh listen_test/onnx pytorch_`
+compiles the app's Swift detector into a CLI and runs the JVM test
+`ChordDetectorParityTest` on the same WAVs (skipped without `-PchordsStems`); 100 % agreement
+on all four stem sets (2026-12-03). Re-run it after changing either side.
+On the device (Redmi 24116RACCG, MT6789, debug build) a 241 s song takes **42 s** to analyse
+once (71 chords), then 2–57 ms from the cache. While the song plays (first open, tempo detection
+running too) it takes 64 s; measured in Release on the same phone: **0 underruns** across that
+whole window and in four 50 s cold/warm runs, so the extra decoding does not starve playback
+there. Not measured on the slower G99. `--ez rechord true` skips the chord cache once. adb: `--es song <part of name or hash>` opens a
+cached song without separating, `--es chordsheet wheel|edit` opens that sheet,
+`--ez chordtest true` corrects one chord "everywhere", undoes it and logs `chordtest: … OK`
+(tag `MazutChords`). Quote a value with spaces **inside** the shell string —
+`adb shell "am start … --es song 'another brick'"` — otherwise `am` takes the second word
+for a URI and silently drops every switch after it. The phone's log buffer is 256 KB and
+rolls over in seconds; `adb logcat -G 16M` before a long run.
+Timeline rule: no per-frame loops while idle (`withFrameNanos` in a `while(true)`) — they
+burn frames with nothing playing and make every Compose UI test time out
+(`ComposeNotIdleException`); follow-resume uses `snapshotFlow` on the position state.
+
+Not in this version: the timing check, the Learning tab's video/photo/document items, and background playback/MediaSession.
 
 **Cancelling a separation** (overlay button, like iOS, plus a Cancel action on the notification) sets
 `SeparationBus.cancelRequested`; the wrapping `StemSink` in `MazutSeparator` returns `false` on the next
@@ -488,8 +531,9 @@ is never in memory.
 - **ORT threads spin = off** (`MazutSeparator.SPIN`, `session.intra_op.allow_spinning = 0`). On the
   8 Elite in `android-bench` (2026-12-02), 8 threads *with* spinning was ~2× slower in three of four
   measurements (4080–4954 ms/segment) than without (1857/2595 ms); busy-waiting threads take cores from
-  the ones computing. Bench runs there vary a lot (HyperOS scheduler), so confirm on a real song with
-  several runs per setting: `--ei threads N --ez spin true|false` override both without a rebuild.
+  the ones computing. Confirmed on a real song on the MT6789 (Redmi Note 14 Pro, Release, 42 segments,
+  2026-12-03): spin on 409 s (inference 7938 ms/segment) → spin off **327 s and 340 s** (6468 / 6734 ms),
+  ~18 % faster. `--ei threads N --ez spin true|false` override both without a rebuild.
 - **Keep the CPU EP with all cores.** Measured, not assumed: XNNPACK is 1.75× slower and
   wants 3.3 GB; NNAPI is 5.9× slower. int8 and a 3.9 s window both destroyed quality for
   no speed gain. The GPU path was assessed and rejected. See `conversion/README.md` before

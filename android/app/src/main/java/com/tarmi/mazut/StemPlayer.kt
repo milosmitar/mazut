@@ -75,6 +75,12 @@ class StemPlayer(private val onState: () -> Unit) {
     private var track: AudioTrack? = null
     private var thread: Thread? = null
     @Volatile private var seekTo = -1.0
+    /**
+     * Traženje koje nit upravo obrađuje: `seekTo` je već obrisan, a `marks`
+     * (pa i `positionSeconds`) još pokazuju stari položaj. `skip` računa od
+     * njega, da ponovljeni ±5 s u tom trenutku ne krene od starog mesta.
+     */
+    @Volatile private var seekInFlight = -1.0
     @Volatile private var running = false
     /** Fajlovi iz `open` — da se posle pada niti plejer otvori ponovo (`recover`). */
     private var openedFiles: List<File>? = null
@@ -252,6 +258,22 @@ class StemPlayer(private val onState: () -> Unit) {
     fun seek(seconds: Double) {
         seekTo = seconds.coerceIn(0.0, durationSeconds)
         onState()
+    }
+
+    /**
+     * Skok za `seconds` (± 5 s dugmad). Računa od traženja koje nit još nije
+     * obradila, ako ga ima — inače bi brzi dodiri jedan za drugim skakali od
+     * istog starog položaja. Preko B uključene petlje nit sama vraća na A.
+     */
+    fun skip(seconds: Double) {
+        val pending = seekTo
+        val inFlight = seekInFlight
+        val from = when {
+            pending >= 0 -> pending
+            inFlight >= 0 -> inFlight
+            else -> positionSeconds
+        }
+        seek(from + seconds)
     }
 
     /**
@@ -476,6 +498,7 @@ class StemPlayer(private val onState: () -> Unit) {
             while (running) {
                 val want = seekTo
                 if (want >= 0) {
+                    seekInFlight = want
                     seekTo = -1.0
                     atEnd = false
                     pendingTo = 0        // posle traženja je stari ostatak pogrešan zvuk
@@ -486,6 +509,7 @@ class StemPlayer(private val onState: () -> Unit) {
                     sincePrime = 0
                     lastEnd = issue
                     marks = listOf(Mark(written, issue))
+                    seekInFlight = -1.0
                 }
                 if (!isPlaying) {
                     Thread.sleep(IDLE_MS)

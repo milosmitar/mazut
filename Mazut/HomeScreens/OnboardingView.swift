@@ -82,7 +82,9 @@ private let introPages: [IntroPage] = [
         subtitle: "Drill the hard part of a song: loop it, slow it down, play along with the click.",
         features: [
             IntroFeature(systemImage: "waveform", title: "Song timeline",
-                         detail: "See the whole song as a waveform. Tap or drag to jump, pinch to zoom in."),
+                         detail: "The waveform zooms in so chord names fit, and scrolls with the playhead a third from the left — so you always see what's coming. Tap or drag to jump, pinch to zoom."),
+            IntroFeature(systemImage: "goforward.5", title: "Skip 5 seconds",
+                         detail: "Tap ↺5 or 5↻ to jump back or ahead; hold to keep going. Inside a loop it wraps around to A."),
             IntroFeature(systemImage: "arrow.triangle.2.circlepath", title: "A–B loop",
                          detail: "Tap Set A, then Set B, and that part repeats without a gap. Use − / + to nudge either end."),
             IntroFeature(systemImage: "tortoise", title: "Slow down",
@@ -90,7 +92,23 @@ private let introPages: [IntroPage] = [
             IntroFeature(systemImage: "metronome", title: "Song tempo",
                          detail: "The metronome sets itself to the song's tempo and follows the speed. Tap the BPM to double or halve it."),
             IntroFeature(systemImage: "bookmark", title: "Remembered per song",
-                         detail: "Speed and tempo are saved with each song for next time. The loop starts fresh every time."),
+                         detail: "Speed, tempo and the A–B loop are saved with each song. The loop comes back switched off — tap the loop button when you want it to repeat."),
+        ]
+    ),
+    IntroPage(
+        systemImage: "pianokeys",
+        tint: .indigo,
+        title: "Song Chords",
+        subtitle: "Every song's chords are recognised on your device and shown above the waveform.",
+        features: [
+            IntroFeature(systemImage: "hand.tap", title: "Jump to a chord",
+                         detail: "Tap a chord in the timeline to play from where it starts."),
+            IntroFeature(systemImage: "circle.circle", title: "Circle of fifths",
+                         detail: "The button in the timeline's corner shows the song's key on the circle of fifths, lighting up each chord as it plays."),
+            IntroFeature(systemImage: "pencil", title: "Fix a wrong chord",
+                         detail: "Long-press a chord in the timeline, or tap the chord's name above the circle of fifths, and pick the right one — for that spot or the whole song."),
+            IntroFeature(systemImage: "arrow.uturn.backward", title: "Back to detected",
+                         detail: "Your corrections are kept with the song and underlined in red; you can always return to the detected chord."),
         ]
     ),
     IntroPage(

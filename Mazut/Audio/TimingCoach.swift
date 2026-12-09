@@ -1052,12 +1052,13 @@ final class TimingCoach {
         // headphones are in, so the refusal is about the speaker, not silence.
         try? session.setCategory(.playAndRecord, mode: .default,
                                  options: [.defaultToSpeaker, .allowBluetoothA2DP])
-        try? session.setActive(true)
+        AudioSessionHandoff.noteActive((try? session.setActive(true)) != nil)
         #endif
     }
 
     private func restoreSession(afterInterruption: Bool = false) {
         let sounding = (metronome?.isRunning ?? false) || StemMixerEngine.shared.isPlaying
+            || StemMixerEngine.shared.isStarting   // play() waiting for the session
         AudioSessionHandoff.restorePlayback(keepActive: sounding, afterInterruption: afterInterruption)
         metronome?.restartIfRunning()
     }

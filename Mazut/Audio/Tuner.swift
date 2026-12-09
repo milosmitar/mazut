@@ -152,7 +152,8 @@ final class Tuner {
     /// microphone was open (play on the lock screen ends a drill) — deactivating
     /// would cut it off; otherwise deactivates so other apps can resume.
     private func restoreSession(afterInterruption: Bool = false) {
-        AudioSessionHandoff.restorePlayback(keepActive: StemMixerEngine.shared.isPlaying,
+        AudioSessionHandoff.restorePlayback(keepActive: StemMixerEngine.shared.isPlaying
+                                                  || StemMixerEngine.shared.isStarting,
                                             afterInterruption: afterInterruption)
     }
 
@@ -258,7 +259,7 @@ final class Tuner {
         let session = AVAudioSession.sharedInstance()
         // .measurement disables processing (AGC/EQ) → more accurate frequency.
         try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
-        try? session.setActive(true)
+        AudioSessionHandoff.noteActive((try? session.setActive(true)) != nil)
         #endif
     }
 }

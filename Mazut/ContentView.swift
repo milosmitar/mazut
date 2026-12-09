@@ -97,16 +97,6 @@ struct ContentView: View {
     /// Current playback queue and whether to advance to the next song when it finishes.
     @State private var playQueue: [CachedSong] = []
     @State private var autoAdvance = false
-    /// The open song's A–B loop is restored from / saved to its practice.json —
-    /// only when the user picked the song (library tap, next/previous in the
-    /// library, fresh separation). False for playlist playback and for a song the
-    /// app moved on to by itself (shuffle at a song's end): no saved loop is
-    /// applied, so it can't trap playback, and loop edits there aren't saved.
-    /// Its own flag, not `!autoAdvance`: shuffle advances with autoAdvance false.
-    @State private var persistLoop = false
-    /// The song's stored loop while `persistLoop` is false — written back as is
-    /// by savePractice (speed/tempo changes), without re-reading the file.
-    @State private var storedLoop: PracticeSettings.SavedLoop?
     /// Pause (seconds) between songs in the current playlist.
     @State private var playbackDelay = 0
     /// Task that waits out the pause, then plays the next song (cancelled on manual action).
@@ -120,6 +110,11 @@ struct ContentView: View {
     /// Chords of the current song (ChordDetector), nil while analysing / unknown.
     @State private var chordTrack: ChordTrack?
     @State private var chordTask: Task<Void, Never>?
+    /// The user's chord corrections for the current song (chord-edits.json).
+    @State private var chordEdits: [ChordTrack.Segment] = []
+    /// What the player shows: detection with the corrections laid over it. Kept,
+    /// not computed on every render; `refreshShownChords()` after either changes.
+    @State private var shownChords: ChordTrack?
     @State private var waveformTask: Task<Void, Never>?
     /// Short hint under the loop controls (e.g. why "Set B" was refused).
     @State private var loopHint: String?
@@ -173,7 +168,7 @@ struct ContentView: View {
             engine.onPlaybackFinished = { playNext() }
             engine.onRemoteNext = { playNextManual() }
             engine.onRemotePrevious = { playPrevious() }
-            engine.onLoopEdited = { if persistLoop { savePractice() } }
+            engine.onLoopEdited = { savePractice() }
         }
         // Leaving the foreground: write a loop nudge still waiting out its
         // debounce now — the app may be suspended or killed before it fires.
@@ -259,7 +254,7 @@ struct ContentView: View {
                             // Queue = the whole (sorted) library → manual switching works,
                             // but without auto-advance at the end of the song.
                             playbackDelay = 0
-                            openCached(song, queue: songs, autoAdvance: false, restoresLoop: true)
+                            openCached(song, queue: songs, autoAdvance: false)
                         } label: {
                             SongRow(song: song)
                                 .contentShape(Rectangle())
@@ -1214,6 +1209,8 @@ struct ContentView: View {
         chordTask?.cancel()
         chordTask = nil
         chordTrack = nil
+        chordEdits = []
+        shownChords = nil
         engine.unload()
         // Leaving the player silences the metronome (started there for the song).
         if metronome.isRunning {
@@ -1230,8 +1227,6 @@ struct ContentView: View {
         nowPlayingID = nil
         playQueue = []
         autoAdvance = false
-        persistLoop = false
-        storedLoop = nil
         playbackDelay = 0
         library = StemCache.library()
     }
@@ -1323,15 +1318,13 @@ struct ContentView: View {
     /// Load a cached song into the mixer without re-running separation.
     /// `queue` is the playback queue, `autoAdvance` whether to advance to the next
     /// song at the end, `autoPlay` whether playback starts immediately,
-    /// `restoresLoop` whether the song's saved A–B loop applies (see persistLoop).
     private func openCached(_ song: CachedSong, queue: [CachedSong],
-                            autoAdvance: Bool, autoPlay: Bool = false,
-                            restoresLoop: Bool = false) {
+                            autoAdvance: Bool, autoPlay: Bool = false) {
         delayTask?.cancel()
         self.playQueue = queue
         self.autoAdvance = autoAdvance
-        // Before engine.load: it delivers a pending (debounced) loop save for the
-        // previous song, which must still see that song's persistLoop.
+        // engine.load delivers a pending (debounced) loop save for the previous
+        // song first, while nowPlayingID still names it.
         // Carry over settings (volume / mute / solo) from the previous song.
         let prev = Dictionary(stems.map { ($0.kind, $0) }, uniquingKeysWith: { a, _ in a })
         let assigned = StemKind.allCases.map { kind -> Stem in
@@ -1348,7 +1341,6 @@ struct ContentView: View {
         do {
             if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
             try engine.load(stems: stems)
-            persistLoop = restoresLoop
             nowPlayingTitle = song.name
             nowPlayingID = song.id
             // Now Playing first: restorePractice (speed, jump to A) republishes
@@ -1359,7 +1351,7 @@ struct ContentView: View {
             if autoPlay { engine.play() }
         } catch {
             loadError = error.localizedDescription
-            // The engine is half rebuilt and persistLoop / nowPlayingID still
+            // The engine is half rebuilt and nowPlayingID still
             // describe the previous song — a later loop or speed save would land
             // in its practice.json. Close the player cleanly instead.
             backToList()
@@ -1429,8 +1421,7 @@ struct ContentView: View {
             engine.seek(to: 0)   // no previous song → just rewind to start
             return
         }
-        openCached(playQueue[i - 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
-                   restoresLoop: !autoAdvance)
+        openCached(playQueue[i - 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
     }
 
     /// Manual (button) — next song in the queue (random if shuffle is enabled,
@@ -1439,13 +1430,11 @@ struct ContentView: View {
         guard let i = currentQueueIndex else { return }
         if shuffleEnabled {
             guard let next = randomOtherSong(excluding: i) else { return }
-            openCached(next, queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
-                       restoresLoop: !autoAdvance)
+            openCached(next, queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
             return
         }
         guard i + 1 < playQueue.count else { return }
-        openCached(playQueue[i + 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true,
-                   restoresLoop: !autoAdvance)
+        openCached(playQueue[i + 1], queue: playQueue, autoAdvance: autoAdvance, autoPlay: true)
     }
 
     // MARK: - Transport
@@ -1472,27 +1461,21 @@ struct ContentView: View {
     /// through while animating.
     private var transportHeader: some View {
         VStack(spacing: 10) {
-            SongTimelineView(engine: engine, levels: waveformLevels, chords: chordTrack)
-            if let chordTrack, chordTrack.chords.contains(where: { $0.root != nil }) {
-                CurrentChordView(engine: engine, track: chordTrack)
-            }
+            SongTimelineView(engine: engine, levels: waveformLevels, chords: shownChords,
+                             songID: nowPlayingID, setChord: setChord, resetChord: resetChord)
 
-            HStack(spacing: 22) {
-                Button {
-                    shuffleEnabled.toggle()
-                } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 16))
-                        .foregroundStyle(shuffleEnabled ? Color.accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
-
+            HStack(spacing: 26) {
                 Button {
                     playPrevious()
                 } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 22))
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 18))
                 }
+                .accessibilityLabel("Previous song")
+
+                // exitsLoop false: inside a running A–B loop a skip past B wraps
+                // to A instead of switching the loop off (and saving that).
+                SkipButton(seconds: -5) { engine.seek(to: engine.currentTime + $0, exitsLoop: false) }
 
                 Button {
                     engine.togglePlayPause()
@@ -1501,13 +1484,35 @@ struct ContentView: View {
                         .font(.system(size: 44))
                 }
 
+                SkipButton(seconds: 5) { engine.seek(to: engine.currentTime + $0, exitsLoop: false) }
+
                 Button {
                     playNextManual()
                 } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 22))
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 18))
                 }
                 .disabled(!canGoNext)
+                .accessibilityLabel("Next song")
+            }
+
+            HStack {
+                Button {
+                    shuffleEnabled.toggle()
+                } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 16))
+                        .foregroundStyle(shuffleEnabled ? Color.accentColor : .secondary)
+                        .frame(width: 44, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Shuffle")
+                .accessibilityAddTraits(shuffleEnabled ? .isSelected : [])
+
+                Spacer()
+                controlsToggle
+                Spacer()
 
                 Button {
                     repeatEnabled.toggle()
@@ -1515,11 +1520,13 @@ struct ContentView: View {
                     Image(systemName: "repeat")
                         .font(.system(size: 16))
                         .foregroundStyle(repeatEnabled ? Color.accentColor : .secondary)
+                        .frame(width: 44, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Repeat song")
+                .accessibilityAddTraits(repeatEnabled ? .isSelected : [])
             }
-
-            controlsToggle
         }
         .padding(.horizontal)
         .padding(.top, 12)
@@ -1721,28 +1728,24 @@ struct ContentView: View {
         }
     }
 
-    /// Save the current song's speed, tempo and A–B loop (see PracticeStore).
-    /// Opened from a playlist (`persistLoop == false`) the stored loop is kept
-    /// as is — the loop on screen there isn't the song's practice loop.
+    /// Save the current song's speed, tempo and A–B loop (see PracticeStore) —
+    /// wherever the song was opened from (library, playlist, shuffle).
     private func savePractice() {
         guard let id = nowPlayingID else { return }
         var settings = PracticeSettings(rate: engine.rate,
                                         detectedBPM: detectedBPM,
                                         bpm: songBPM,
                                         tempoVersion: tempoVersion)
-        if persistLoop {
-            settings.abLoop = engine.loopStart.map {
-                .init(start: $0, end: engine.loopEnd,
-                      enabled: engine.isLoopEnabled ? true : nil)
-            }
-        } else {
-            settings.abLoop = storedLoop
+        settings.abLoop = engine.loopStart.map {
+            .init(start: $0, end: engine.loopEnd,
+                  enabled: engine.isLoopEnabled ? true : nil)
         }
         PracticeStore.save(settings, songID: id)
     }
 
-    /// Restore the song's saved speed, and its A–B loop unless it was opened from
-    /// a playlist (`engine.load` cleared the loop, so there it starts empty).
+    /// Restore the song's saved speed and its A–B loop. The loop comes back
+    /// switched **off**, wherever the song was opened from: it repeats only once
+    /// the user turns it on, so a saved loop never traps playlist/shuffle playback.
     /// Call after `engine.load` and setting `nowPlayingID`.
     /// The metronome goes to the song's tempo: the user's choice for this song,
     /// else the detected one — detected now in the background if not cached yet.
@@ -1754,10 +1757,9 @@ struct ContentView: View {
         loadChords(songID: id, stems: songStems)
         let saved = PracticeStore.load(songID: id)
         engine.setRate(saved.rate ?? 1)
-        storedLoop = saved.abLoop
-        if persistLoop, let loop = saved.abLoop {
-            engine.restoreLoop(start: loop.start, end: loop.end,
-                               enabled: loop.enabled ?? false)
+        if let loop = saved.abLoop {
+            // `enabled` in the file is ignored: always restored off.
+            engine.restoreLoop(start: loop.start, end: loop.end, enabled: false)
         }
 
         detectedBPM = saved.detectedBPM
@@ -1820,6 +1822,8 @@ struct ContentView: View {
     private func loadChords(songID id: String, stems songStems: [StemKind: URL]) {
         chordTask?.cancel()
         chordTrack = nil
+        chordEdits = ChordStore.loadEdits(songID: id)   // small file; edits apply as soon as chords arrive
+        refreshShownChords()
         chordTask = Task {
             let work = Task.detached(priority: .utility) { () -> ChordTrack? in
                 if let cached = ChordStore.load(songID: id), cached.version == ChordDetector.version {
@@ -1837,8 +1841,45 @@ struct ContentView: View {
             }
             guard !Task.isCancelled, nowPlayingID == id else { return }
             chordTrack = track
+            refreshShownChords()
             chordTask = nil
         }
+    }
+
+    private func refreshShownChords() {
+        shownChords = chordTrack?.applying(chordEdits)
+    }
+
+    /// The user corrected a chord of song `songID`: `target` (a segment of the shown
+    /// chords) becomes `root`/`minor` (root nil = no chord). With `everywhere`,
+    /// every *detected* stretch showing the same chord changes too — detection
+    /// tends to repeat a mistake, but chords the user set by hand stay as set.
+    /// Refused if the player moved on to another song while the editor was open.
+    private func setChord(songID: String, _ target: ChordTrack.Segment, root: Int?, minor: Bool,
+                          everywhere: Bool) {
+        guard songID == nowPlayingID, let shown = shownChords else { return }
+        var targets = [target]
+        if everywhere {
+            targets += shown.chords.filter {
+                $0.sameChord(as: target) && $0.edited != true && $0.start != target.start
+            }
+        }
+        for t in targets {
+            // Stored edits never overlap: older ones lose the part under the new one.
+            chordEdits = ChordTrack.edits(chordEdits, without: t.start, t.end)
+            chordEdits.append(.init(start: t.start, end: t.end, root: root, minor: minor, edited: true))
+        }
+        ChordStore.saveEdits(chordEdits, songID: songID)
+        refreshShownChords()
+    }
+
+    /// Back to what was detected in `target`'s time range — only there: an edit
+    /// reaching past it keeps the part outside.
+    private func resetChord(songID: String, _ target: ChordTrack.Segment) {
+        guard songID == nowPlayingID else { return }
+        chordEdits = ChordTrack.edits(chordEdits, without: target.start, target.end)
+        ChordStore.saveEdits(chordEdits, songID: songID)
+        refreshShownChords()
     }
 
     /// Detected (fractional) tempo → the metronome's integer range.
@@ -1983,7 +2024,6 @@ struct ContentView: View {
                 autoAdvance = false
                 if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
                 try engine.load(stems: stems)
-                persistLoop = true
                 nowPlayingTitle = local.deletingPathExtension().lastPathComponent
                 // Song key = the name of the folder containing the stems (content hash).
                 nowPlayingID = map.values.first?.deletingLastPathComponent().lastPathComponent
@@ -2271,4 +2311,52 @@ private enum LibrarySort: String, CaseIterable, Identifiable {
 
 #Preview {
     ContentView()
+}
+
+/// ±N-second skip. A tap skips once; held, it keeps skipping — every 0.3 s at
+/// first, every 0.15 s after about 1.5 s — until released.
+///
+/// The press lives in @GestureState, which resets when the touch is cancelled
+/// (call, Control Center, app to background); a DragGesture's onEnded doesn't
+/// run then, and the repeat would go on to the end of the song.
+private struct SkipButton: View {
+    let seconds: TimeInterval
+    let skip: (TimeInterval) -> Void
+
+    @GestureState private var pressed = false
+    @State private var repeatTask: Task<Void, Never>?
+
+    var body: some View {
+        Image(systemName: seconds < 0 ? "gobackward.5" : "goforward.5")
+            .font(.system(size: 24))
+            .foregroundStyle(Color.accentColor)
+            .opacity(repeatTask == nil ? 1 : 0.5)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($pressed) { _, state, _ in state = true }
+            )
+            .onChange(of: pressed) { _, isPressed in
+                repeatTask?.cancel()
+                repeatTask = nil
+                guard isPressed else { return }
+                skip(seconds)
+                repeatTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    var ticks = 0
+                    while !Task.isCancelled {
+                        skip(seconds)
+                        ticks += 1
+                        try? await Task.sleep(for: .milliseconds(ticks < 4 ? 300 : 150))
+                    }
+                }
+            }
+            .onDisappear { repeatTask?.cancel(); repeatTask = nil }
+            .accessibilityElement()
+            .accessibilityLabel(seconds < 0 ? "Back \(Int(-seconds)) seconds"
+                                             : "Forward \(Int(seconds)) seconds")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { skip(seconds) }
+    }
 }

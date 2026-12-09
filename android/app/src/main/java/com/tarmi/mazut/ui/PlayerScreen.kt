@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,8 +30,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
@@ -41,8 +48,12 @@ import androidx.compose.ui.unit.sp
 import com.tarmi.mazut.Metronome
 import com.tarmi.mazut.PracticeSession
 import com.tarmi.mazut.R
+import com.tarmi.mazut.ChordSession
+import com.tarmi.mazut.ChordTrack
 import com.tarmi.mazut.StemPlayer
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -91,6 +102,28 @@ fun PlayerScreen(
         }
     }
 
+    // Glatki položaj za liniju vremena, svaki frejm dok svira. `positionSeconds`
+    // ide u skokovima (glava `AudioTrack`-a se pomera po periodu miksovanja),
+    // što se u zumiranom prikazu koji klizi vidi kao trzanje. Zato se položaj
+    // predviđa iz proteklog vremena i brzine, a sirova vrednost ga samo blago
+    // vuče; veliko odstupanje (traženje, skok petlje) se preuzima odmah.
+    var smooth by remember { mutableDoubleStateOf(0.0) }
+    LaunchedEffect(player) {
+        var lastNs = System.nanoTime()
+        while (true) {
+            if (player.isPlaying) withFrameNanos { } else delay(50)
+            val nowNs = System.nanoTime()
+            val dt = (nowNs - lastNs) / 1e9
+            lastNs = nowNs
+            val raw = player.positionSeconds
+            smooth = if (!player.isPlaying) raw else {
+                val predicted = smooth + dt * player.rate
+                val err = raw - predicted
+                if (abs(err) > 0.15) raw else predicted + err * 0.1
+            }
+        }
+    }
+
     // Čuvanje brzine i petlje: jednom, kad izmene stanu.
     LaunchedEffect(player, player.rate, player.loopStart, player.loopEnd, player.loopEnabled) {
         delay(500)
@@ -102,6 +135,24 @@ fun PlayerScreen(
 
     val duration = player.durationSeconds.coerceAtLeast(0.1)
     val shown = draft ?: position
+
+    // Akordi pesme (null dok se računaju) i prozori za njih. Ispravka nosi
+    // folder pesme, da ne padne u sledeću ako plejer pređe dalje dok je otvorena.
+    val chords = ChordSession.shown
+    var showWheel by remember(player) { mutableStateOf(false) }
+    var editing by remember(player) { mutableStateOf<Pair<java.io.File?, ChordTrack.Segment>?>(null) }
+    val edit: (ChordTrack.Segment) -> Unit = { editing = ChordSession.songDir to it }
+    // adb `--es chordsheet wheel|edit` (dodir se sa adb-a ne može).
+    LaunchedEffect(chords != null, ChordSession.devSheet) {
+        val c = chords ?: return@LaunchedEffect
+        when (ChordSession.devSheet) {
+            "wheel" -> showWheel = true
+            "edit" -> c.nowAndNext(player.positionSeconds).first?.let(edit)
+                ?: c.chords.firstOrNull { it.root != null }?.let(edit)
+            else -> return@LaunchedEffect
+        }
+        ChordSession.devSheet = null
+    }
 
     Column(Modifier.fillMaxSize().background(MazutBackground).safeDrawingPadding()) {
         // Zaglavlje: strelica natrag i naslov pesme (iOS inline navigation bar).
@@ -122,8 +173,9 @@ fun PlayerScreen(
 
         Column(Modifier.padding(horizontal = 16.dp)) {
             SongTimeline(
+                songKey = player.openedFor,
                 duration = duration,
-                position = shown,
+                position = { draft ?: smooth },
                 levels = levels,
                 loopStart = player.loopStart,
                 loopEnd = player.loopEnd,
@@ -132,6 +184,9 @@ fun PlayerScreen(
                 onSeek = { player.seek(it); draft = null },
                 onLoopRegion = { a, b, on -> player.setLoopRegion(a, b, on) },
                 onToggleLoop = { player.enableLoop(!player.loopEnabled) },
+                chords = chords,
+                onEditChord = edit,
+                onShowWheel = { showWheel = true },
             )
             Spacer(Modifier.height(6.dp))
             Row(
@@ -156,11 +211,12 @@ fun PlayerScreen(
                 onPrevious = onPrevious,
                 onNext = onNext,
                 onToggle = { player.toggle(); playing = player.isPlaying },
-            )
-            Spacer(Modifier.height(4.dp))
-            ControlsToggle(player, expanded) {
-                expanded = !expanded
-                prefs.edit().putBoolean(EXPANDED_KEY, expanded).apply()
+                onSkip = { player.skip(it) },
+            ) {
+                ControlsToggle(player, expanded) {
+                    expanded = !expanded
+                    prefs.edit().putBoolean(EXPANDED_KEY, expanded).apply()
+                }
             }
             AnimatedVisibility(
                 visible = expanded,
@@ -173,6 +229,29 @@ fun PlayerScreen(
         }
 
         HorizontalDivider(color = MazutSeparator)
+
+        if (showWheel && chords != null) {
+            ChordWheelSheet(
+                track = chords,
+                position = { smooth },
+                playing = playing,
+                onTogglePlay = { player.toggle(); playing = player.isPlaying },
+                onEdit = edit,
+                onDismiss = { showWheel = false },
+            )
+        }
+        val target = editing
+        if (target != null && chords != null) {
+            ChordEditSheet(
+                track = chords,
+                segment = target.second,
+                onSave = { root, minor, everywhere ->
+                    ChordSession.setChord(target.first, target.second, root, minor, everywhere)
+                },
+                onReset = { ChordSession.resetChord(target.first, target.second) },
+                onDismiss = { editing = null },
+            )
+        }
 
         Column(Modifier.verticalScroll(rememberScrollState())) {
             StemKind.entries.forEachIndexed { i, kind ->
@@ -192,7 +271,9 @@ private const val EXPANDED_KEY = "playerControlsExpanded"
  */
 @Composable
 private fun ControlsToggle(player: StemPlayer, expanded: Boolean, onToggle: () -> Unit) {
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    // Bez fillMaxWidth: u redu transporta bi zauzeo sve, pa dugme za ponavljanje
+    // desno od njega ne bi dobilo mesta. Centriraju ga razmaci u tom redu.
+    Box(contentAlignment = Alignment.Center) {
         Row(
             Modifier
                 .clip(CircleShape)
@@ -521,6 +602,10 @@ private fun Clock(seconds: Double) {
     )
 }
 
+/**
+ * Transport kao na iOS-u: gore prethodna pesma, −5 s, play, +5 s, sledeća;
+ * dole mešanje, dugme za rasklapanje (`toggle`) i ponavljanje.
+ */
 @Composable
 private fun Transport(
     playing: Boolean,
@@ -533,97 +618,193 @@ private fun Transport(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onToggle: () -> Unit,
+    onSkip: (Double) -> Unit,
+    toggle: @Composable () -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onShuffle) {
-            Icon(
-                painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle",
-                tint = if (shuffle) MazutRed else MazutSecondary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        IconButton(onClick = onPrevious, enabled = canPrevious) {
-            Icon(
-                painterResource(R.drawable.ic_prev), contentDescription = "Previous",
-                tint = if (canPrevious) Color.White else MazutTertiary,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        Box(
-            Modifier
-                .size(52.dp)
-                .clip(CircleShape)
-                .background(MazutRed),
-            contentAlignment = Alignment.Center,
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onToggle, modifier = Modifier.size(52.dp)) {
+            IconButton(onClick = onPrevious, enabled = canPrevious) {
                 Icon(
-                    painterResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play),
-                    contentDescription = if (playing) "Pause" else "Play",
-                    tint = Color.White, modifier = Modifier.size(24.dp),
+                    painterResource(R.drawable.ic_prev), contentDescription = "Previous song",
+                    tint = if (canPrevious) Color.White else MazutTertiary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            SkipButton(-5.0, onSkip)
+            Box(
+                Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(MazutRed),
+                contentAlignment = Alignment.Center,
+            ) {
+                IconButton(onClick = onToggle, modifier = Modifier.size(52.dp)) {
+                    Icon(
+                        painterResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play),
+                        contentDescription = if (playing) "Pause" else "Play",
+                        tint = Color.White, modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+            SkipButton(5.0, onSkip)
+            IconButton(onClick = onNext, enabled = canNext) {
+                Icon(
+                    painterResource(R.drawable.ic_next), contentDescription = "Next song",
+                    tint = if (canNext) Color.White else MazutTertiary,
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }
-        Spacer(Modifier.width(10.dp))
-        IconButton(onClick = onNext, enabled = canNext) {
-            Icon(
-                painterResource(R.drawable.ic_next), contentDescription = "Next",
-                tint = if (canNext) Color.White else MazutTertiary,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        IconButton(onClick = onRepeat) {
-            Icon(
-                painterResource(R.drawable.ic_repeat), contentDescription = "Repeat",
-                tint = if (repeatOne) MazutRed else MazutSecondary,
-                modifier = Modifier.size(18.dp),
-            )
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onShuffle) {
+                Icon(
+                    painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle",
+                    tint = if (shuffle) MazutRed else MazutSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            toggle()
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onRepeat) {
+                Icon(
+                    painterResource(R.drawable.ic_repeat), contentDescription = "Repeat song",
+                    tint = if (repeatOne) MazutRed else MazutSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
 
 /**
+ * ±N s (iOS `SkipButton`). Dodir skoči jednom; držanje skače dalje — na
+ * 0.3 s, posle ~1.5 s na 0.15 s — dok se prst ne digne. Ponavljanje se gasi u
+ * `finally`, pa staje i kad sistem prekine dodir (poziv, obaveštenja).
+ */
+@Composable
+private fun SkipButton(seconds: Double, onSkip: (Double) -> Unit) {
+    val skip by rememberUpdatedState(onSkip)
+    val scope = rememberCoroutineScope()
+    var held by remember { mutableStateOf(false) }
+    val label = if (seconds < 0) "Back ${(-seconds).toInt()} seconds" else "Forward ${seconds.toInt()} seconds"
+    Box(
+        Modifier
+            .size(48.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+                role = Role.Button
+                onClick(label) { skip(seconds); true }
+            }
+            .pointerInput(seconds) {
+                awaitEachGesture {
+                    awaitFirstDown()
+                    held = true
+                    skip(seconds)
+                    val repeat = scope.launch {
+                        delay(400)
+                        var ticks = 0
+                        while (isActive) {
+                            skip(seconds)
+                            ticks++
+                            delay(if (ticks < 4) 300 else 150)
+                        }
+                    }
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        repeat.cancel()
+                        held = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painterResource(if (seconds < 0) R.drawable.ic_skip_back_5 else R.drawable.ic_skip_fwd_5),
+            contentDescription = null,
+            tint = MazutRed.copy(alpha = if (held) 0.5f else 1f),
+            modifier = Modifier.size(28.dp),
+        )
+    }
+}
+
+/**
  * Linija vremena: lenjir sa vremenima, talasna forma mix-a i glava za čitanje —
- * iOS `SongTimelineView`, bez zuma. Petlja je samo nijansa preko talasne forme;
- * između „Set A“ i „Set B“ raste od A do glave.
+ * iOS `SongTimelineView`. Petlja je samo nijansa preko talasne forme; između
+ * „Set A“ i „Set B“ raste od A do glave.
  *
  * Pokreti (isto kao iOS):
  * - **lenjir**: prevlačenje po praznom → nova petlja (uključena na puštanju);
  *   kod crvene ivice → pomera A ili B; unutar petlje → pomera celu petlju;
  *   dodir unutar petlje → uključi/isključi. Dok traje, crta se nacrt, a
  *   plejer dobija petlju jednom, na puštanju.
- * - **talasna forma**: dodir → traženje; prevlačenje → nacrt položaja.
+ * - **talasna forma**: dodir → traženje; prevlačenje → nacrt položaja (cela
+ *   pesma) ili pomeranje prikaza (zumirano; hvatanje same glave i dalje traži).
+ * - **akordi** (traka ispod lenjira): dodir → skok na početak akorda; dugi
+ *   pritisak (0.5 s, bez pomeranja) → ispravka; prevlačenje kao po talasnoj
+ *   formi, samo što se glava tu ne hvata (da dugi pritisak radi i na akordu
+ *   koji svira). Ime se piše samo gde kućica ima mesta.
+ * - **dugme kruga kvinti** (dole desno, kad ima akorda) → `onShowWheel`.
+ * - Početni zum: kad stignu akordi pesme, prikaz se zumira tako da prosečan
+ *   akord bude širok `CHORD_LABEL_WIDTH` (ime stane). Dok korisnik sam ne
+ *   zumira tu pesmu; nova pesma kreće iz početka.
+ * - **dva prsta** bilo gde → zum (sidro pod prstima), od cele pesme do
+ *   `MIN_SPAN` sekundi. Zumirano, prikaz klizi ispod glave koja stoji na
+ *   trećini širine, pa se vidi šta dolazi; posle pomeranja ili zuma prikaz
+ *   ostaje gde je ostavljen, dok glava ne pređe tu trećinu (ili do dodira).
  *
  * Dok se prevlači, crta se **nacrt** položaja a plejer se ne dira: svaki
  * `seek` ispražnjava `AudioTrack` i pomera šest dekodera, pa bi prevlačenje od
  * dvadeset tačaka bilo dvadeset praznjenja. Pomeri se jednom, na puštanju.
+ *
+ * `position` je lambda i čita se tek u crtanju: menja se svaki frejm, pa se
+ * tako crta iznova samo platno, ne ceo ekran.
  */
 @Composable
 internal fun SongTimeline(
+    songKey: Any?,
     duration: Double,
-    position: Double,
+    position: () -> Double,
     levels: ByteArray?,
     loopStart: Double?,
     loopEnd: Double?,
     loopEnabled: Boolean,
-    onScrub: (Double) -> Unit,
+    /** Nacrt položaja dok se prevlači; null = nacrt otpada (prevlačenje postalo zum). */
+    onScrub: (Double?) -> Unit,
     onSeek: (Double) -> Unit,
     onLoopRegion: (Double, Double, Boolean) -> Unit,
     onToggleLoop: () -> Unit,
+    chords: ChordTrack? = null,
+    onEditChord: (ChordTrack.Segment) -> Unit = {},
+    onShowWheel: () -> Unit = {},
 ) {
-    val measurer = rememberTextMeasurer()
+    // Imena akorda se mere na svaki frejm dok svira; 8 (podrazumevano) je
+    // manje od broja vidljivih kućica, pa bi se merilo iznova.
+    val measurer = rememberTextMeasurer(cacheSize = 64)
+    val chordStyle = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     val labelStyle = TextStyle(
         color = MazutSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
     )
     // Nacrt petlje dok se prevlači po lenjiru — plejer se dira samo na puštanju.
     var loopDraft by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    // Prikaz: [visibleStart, visibleStart + span]; span == null → cela pesma.
+    // Nova pesma počinje od cele pesme.
+    var span by remember(songKey) { mutableStateOf<Double?>(null) }
+    var visibleStart by remember(songKey) { mutableDoubleStateOf(0.0) }
+    var follow by remember(songKey) { mutableStateOf(true) }
+    var gesture by remember { mutableStateOf(false) }
+    /** Korisnik je sam izabrao zum za ovu pesmu (prsti / cela pesma): automatika ga ne dira. */
+    var userZoomed by remember(songKey) { mutableStateOf(false) }
+    var widthPx by remember { mutableIntStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val curChords by rememberUpdatedState(chords)
+    val editChord by rememberUpdatedState(onEditChord)
+
     // Pokret traje preko više rekompozicija; ključ `pointerInput` je samo
     // trajanje, a trenutne granice i radnje se čitaju kroz ove reference.
     val curA by rememberUpdatedState(loopStart)
@@ -633,22 +814,88 @@ internal fun SongTimeline(
     val scrub by rememberUpdatedState(onScrub)
     val commitLoop by rememberUpdatedState(onLoopRegion)
     val toggleLoop by rememberUpdatedState(onToggleLoop)
+    val pos by rememberUpdatedState(position)
 
+    fun visibleSpan() = minOf(span ?: duration, duration)
+    fun isZoomed() = visibleSpan() < duration - 0.01
+    fun clampStart(s: Double) = s.coerceIn(0.0, maxOf(0.0, duration - visibleSpan()))
+    /** Početak prikaza za glavu na `now`: prateći se računa iz glave, inače sačuvan. */
+    fun viewStart(now: Double) =
+        if (follow && isZoomed() && !gesture) clampStart(now - visibleSpan() * PLAYHEAD_FRACTION)
+        else visibleStart
+
+    // Praćenje stoji posle pomeranja/zuma; nastavlja se kad glava *pređe*
+    // trećinu s leva na desno — tu prikaz ne mora da skoči. `snapshotFlow` se
+    // budi samo kad se položaj (stanje) ili prikaz promeni, ne na svaki frejm:
+    // petlja po frejmu bi radila i dok pesma stoji, a Compose testovi nikad ne
+    // bi dočekali mirovanje.
+    val watching = !follow && isZoomed()
+    LaunchedEffect(songKey, watching) {
+        if (!watching) return@LaunchedEffect
+        var wasLeft = false
+        snapshotFlow { pos() < visibleStart + visibleSpan() * PLAYHEAD_FRACTION }.collect { left ->
+            if (wasLeft && !left && !follow && !gesture) follow = true
+            wasLeft = left
+        }
+    }
+
+    // Akordi stigli → početni zum (osim ako je korisnik već zumirao ovu pesmu).
+    // Ispravke akorda (chords se menja, ali ne iz null) prikaz ne diraju.
+    LaunchedEffect(songKey, chords != null, widthPx, duration) {
+        val c = chords ?: return@LaunchedEffect
+        if (userZoomed || widthPx <= 0) return@LaunchedEffect
+        val lengths = c.chords.filter { it.root != null }.map { it.end - it.start }.sorted()
+        if (lengths.isEmpty()) return@LaunchedEffect
+        val median = lengths[lengths.size / 2]
+        val widthDp = with(density) { widthPx.toDp().value }
+        val s = maxOf(minOf(MIN_SPAN, duration), widthDp / CHORD_LABEL_WIDTH * median)
+        span = if (s >= duration - 0.01) null else s
+        follow = true
+    }
+
+    // Akord pod glavom, za čitač ekrana: položaj se menja svaki frejm, a ovo
+    // samo kad pređe na sledeći akord — opis se ne pravi iznova 60× u sekundi.
+    val hasChords = remember(chords) { chords?.chords?.any { it.root != null } == true }
+    val chordIndex by remember(chords) { derivedStateOf { chords?.indexAt(pos()) } }
+
+    Box(
+        Modifier.fillMaxWidth().height(RULER_HEIGHT + CHORD_HEIGHT + WAVE_HEIGHT)
+            .onSizeChanged { widthPx = it.width },
+    ) {
     Canvas(
         Modifier
-            .fillMaxWidth()
-            .height(RULER_HEIGHT + WAVE_HEIGHT)
-            .pointerInput(duration) {
+            .fillMaxSize()
+            .semantics {
+                val c = chords
+                if (c != null && hasChords) {
+                    val cur = chordIndex?.let { c.chords[it] }
+                    val nxt = cur?.let { c.nowAndNext(it.start).second }
+                    contentDescription = chordAccessibilityText(c, cur, nxt)
+                    if (cur != null) onClick("Correct the chord") { editChord(cur); true }
+                }
+            }
+            .pointerInput(duration, songKey) {
                 val slop = 4.dp.toPx()
                 val grab = 16.dp.toPx()
                 val minLen = StemPlayer.MIN_LOOP
-                fun timeAt(x: Float) = (x / size.width).toDouble().coerceIn(0.0, 1.0) * duration
-                fun xAt(t: Double) = (t / duration * size.width).toFloat()
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    // Zamrzni prikaz: dok traje pokret, tačke se preračunavaju
+                    // sa sačuvanim početkom, a ne sa onim koji klizi.
+                    visibleStart = viewStart(pos())
+                    gesture = true
+                    val vs0 = visibleStart
+                    val span0 = visibleSpan()
+                    fun timeAt(x: Float) =
+                        (visibleStart + (x / size.width) * visibleSpan()).coerceIn(0.0, duration)
+                    fun xAt(t: Double) = ((t - visibleStart) / visibleSpan() * size.width).toFloat()
+
                     val x0 = down.position.x
                     val inRuler = down.position.y < RULER_HEIGHT.toPx()
+                    val inChords = !inRuler && down.position.y < (RULER_HEIGHT + CHORD_HEIGHT).toPx()
+                    // U traci akorda se glava ne hvata (dugi pritisak na akord koji svira).
+                    val onPlayhead = !inChords && abs(x0 - xAt(pos())) < grab
 
                     // Šta prevlačenje po lenjiru radi — iOS `beginRulerDrag`.
                     val a = curA
@@ -671,57 +918,136 @@ internal fun SongTimeline(
 
                     var moved = false
                     var lastX = x0
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) break
-                        lastX = ch.position.x
-                        if (!moved && abs(lastX - x0) > slop) moved = true
-                        if (!moved) continue
-                        ch.consume()
-                        val t = timeAt(lastX)
-                        if (!inRuler) { scrub(t); continue }
-                        loopDraft = when (kind) {
-                            RulerDrag.PENDING_CREATE -> {
-                                val anchor = timeAt(x0)
-                                minOf(anchor, t) to maxOf(anchor, t)
+                    var pinch: Pair<Float, Float>? = null   // početni razmak prstiju, sidro (udeo širine)
+                    var panning = false
+                    var held = false
+                    var holdTried = false
+                    var completed = false
+                    try {
+                        while (true) {
+                            // Dugi pritisak na akord: 0.5 s bez pomeranja i bez drugog prsta.
+                            val waitHold = inChords && !moved && !holdTried && pinch == null && curChords != null
+                            val ev = if (waitHold) {
+                                val remaining = HOLD_MS - (android.os.SystemClock.uptimeMillis() - down.uptimeMillis)
+                                withTimeoutOrNull(maxOf(1L, remaining)) { awaitPointerEvent() }
+                            } else awaitPointerEvent()
+                            if (ev == null) {
+                                holdTried = true                 // jednom po dodiru
+                                val c = curChords
+                                val i = c?.indexAt(timeAt(x0))
+                                if (c != null && i != null) {
+                                    held = true
+                                    editChord(c.chords[i])
+                                    // Ostatak dodira ne radi ništa (prozor ga obično i prekine).
+                                    while (awaitPointerEvent().changes.any { it.pressed }) { }
+                                    break
+                                }
+                                continue
                             }
-                            RulerDrag.PENDING_MOVE -> {
-                                val dt = (lastX - x0) / size.width * duration
-                                val shift = dt.coerceIn(-a!!, duration - b!!)
-                                (a + shift) to (b + shift)
+                            val pressed = ev.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size >= 2) {
+                                // Dva prsta: zum. Sve ostalo iz ovog pokreta otpada.
+                                val p0 = pressed[0].position
+                                val p1 = pressed[1].position
+                                val dist = (p0 - p1).getDistance().coerceAtLeast(1f)
+                                val cx = ((p0.x + p1.x) / 2 / size.width).coerceIn(0f, 1f)
+                                val pz = pinch ?: (dist to cx).also {
+                                    pinch = it
+                                    loopDraft = null
+                                    if (moved && !inRuler) scrub(null)
+                                    follow = false
+                                    userZoomed = true
+                                }
+                                val anchorTime = vs0 + pz.second * span0
+                                val newSpan = (span0 * pz.first / dist)
+                                    .coerceIn(minOf(MIN_SPAN, duration), duration)
+                                span = if (newSpan >= duration - 0.01) null else newSpan
+                                visibleStart = clampStart(anchorTime - pz.second * newSpan)
+                                ev.changes.forEach { it.consume() }
+                                continue
                             }
-                            RulerDrag.RESIZE_START ->
-                                t.coerceIn(0.0, maxOf(0.0, b!! - minLen)) to b
-                            RulerDrag.RESIZE_END ->
-                                a!! to t.coerceIn(minOf(duration, a + minLen), duration)
+                            if (pinch != null) continue       // prst ostao posle zuma: ništa
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            lastX = ch.position.x
+                            if (!moved && abs(lastX - x0) > slop) {
+                                moved = true
+                                panning = !inRuler && isZoomed() && !onPlayhead
+                            }
+                            if (!moved) continue
+                            ch.consume()
+                            if (panning) {
+                                follow = false
+                                visibleStart = clampStart(vs0 - (lastX - x0) / size.width * span0)
+                                continue
+                            }
+                            val t = timeAt(lastX)
+                            if (!inRuler) { scrub(t); continue }
+                            loopDraft = when (kind) {
+                                RulerDrag.PENDING_CREATE -> {
+                                    val anchor = timeAt(x0)
+                                    minOf(anchor, t) to maxOf(anchor, t)
+                                }
+                                RulerDrag.PENDING_MOVE -> {
+                                    val dt = (lastX - x0) / size.width * visibleSpan()
+                                    val shift = dt.coerceIn(-a!!, duration - b!!)
+                                    (a + shift) to (b + shift)
+                                }
+                                RulerDrag.RESIZE_START ->
+                                    t.coerceIn(0.0, maxOf(0.0, b!! - minLen)) to b
+                                RulerDrag.RESIZE_END ->
+                                    a!! to t.coerceIn(minOf(duration, a + minLen), duration)
+                            }
                         }
-                    }
 
-                    val d = loopDraft
-                    loopDraft = null
-                    when {
-                        !inRuler -> seek(timeAt(lastX))          // dodir ili kraj prevlačenja
-                        !moved && kind == RulerDrag.PENDING_MOVE -> toggleLoop()
-                        !moved -> {}                             // dodir po praznom lenjiru
-                        d != null -> commitLoop(d.first, d.second,
-                            if (kind == RulerDrag.PENDING_CREATE) true else curEnabled)
+                        val d = loopDraft
+                        loopDraft = null
+                        when {
+                            held || pinch != null || panning -> {}
+                            inChords && !moved -> {                  // dodir na akord: na njegov početak
+                                val c = curChords
+                                val i = c?.indexAt(timeAt(x0))
+                                if (c != null && i != null &&
+                                    (c.chords[i].root != null || c.chords[i].edited == true)
+                                ) { seek(c.chords[i].start); follow = true }
+                            }
+                            !inRuler -> { seek(timeAt(lastX)); follow = true }  // dodir ili kraj prevlačenja
+                            !moved && kind == RulerDrag.PENDING_MOVE -> toggleLoop()
+                            !moved -> {}                             // dodir po praznom lenjiru
+                            d != null -> commitLoop(d.first, d.second,
+                                if (kind == RulerDrag.PENDING_CREATE) true else curEnabled)
+                        }
+                        completed = true
+                    } finally {
+                        gesture = false
+                        // Pokret prekinut pre kraja (nova pesma restartuje pointerInput,
+                        // sistem otme dodir): nacrti ne smeju da ostanu — nacrt položaja
+                        // bi držao sat i glavu na mestu stare pesme.
+                        if (!completed) {
+                            loopDraft = null
+                            scrub(null)
+                        }
                     }
                 }
             }
     ) {
+        val now = pos()
+        val vSpan = visibleSpan()
+        val start = viewStart(now)
         val rulerH = RULER_HEIGHT.toPx()
-        val waveTop = rulerH
+        val chordH = CHORD_HEIGHT.toPx()
+        val waveTop = rulerH + chordH
         val waveH = WAVE_HEIGHT.toPx()
-        val pxPerSec = size.width / duration.toFloat()
+        val pxPerSec = size.width / vSpan.toFloat()
+        fun xOf(t: Double) = ((t - start) * pxPerSec).toFloat()
 
         // --- lenjir: podeoci na najmanje 56 dp ---
         val minGap = 56.dp.toPx()
         val step = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300)
             .firstOrNull { it * pxPerSec >= minGap }?.toDouble() ?: 600.0
-        var t = 0.0
-        while (t <= duration) {
-            val x = (t * pxPerSec).toFloat()
+        var t = kotlin.math.floor(start / step) * step
+        while (t <= start + vSpan) {
+            val x = xOf(t)
             drawLine(
                 color = MazutSecondary.copy(alpha = 0.6f),
                 start = Offset(x, rulerH - 7.dp.toPx()), end = Offset(x, rulerH),
@@ -740,6 +1066,50 @@ internal fun SongTimeline(
             strokeWidth = 1f,
         )
 
+        // --- akordi: kućica po akordu; onaj koji svira je crven ---
+        chords?.let { c ->
+            val current = c.indexAt(now)
+            val viewEnd = start + vSpan
+            val pad = 2.dp.toPx()
+            for ((i, seg) in c.chords.withIndex()) {
+                if (!(seg.root != null || seg.edited == true) || seg.end <= start || seg.start >= viewEnd) continue
+                val x0 = maxOf(0f, xOf(seg.start))
+                val x1 = minOf(size.width, xOf(seg.end))
+                val w = maxOf(0f, x1 - x0 - 1f)
+                val top = rulerH + pad
+                val h = chordH - 2 * pad
+                val isNow = i == current
+                val corner = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx())
+                if (seg.root == null) {
+                    // „Bez akorda“ koji je korisnik postavio: isprekidano, da se vidi i nađe.
+                    drawRoundRect(
+                        color = if (isNow) MazutRed else Color.Gray.copy(alpha = 0.6f),
+                        topLeft = Offset(x0 + 0.5f, top), size = Size(w, h), cornerRadius = corner,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                            1.dp.toPx(),
+                            pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6f, 4f)),
+                        ),
+                    )
+                } else {
+                    drawRoundRect(
+                        color = if (isNow) MazutRed else Color.White.copy(alpha = 0.14f),
+                        topLeft = Offset(x0 + 0.5f, top), size = Size(w, h), cornerRadius = corner,
+                    )
+                }
+                if (seg.edited == true && (!isNow || seg.root == null)) {
+                    // Postavio korisnik: crvena crta ispod kućice.
+                    drawRect(MazutRed, topLeft = Offset(x0 + 0.5f, top + h - 2.dp.toPx()), size = Size(w, 2.dp.toPx()))
+                }
+                val label = measurer.measure(
+                    c.nameOf(seg),
+                    chordStyle.copy(color = if (seg.root == null) MazutSecondary else Color.White),
+                )
+                if (label.size.width + 6.dp.toPx() <= w) {
+                    drawText(label, topLeft = Offset(x0 + 3.dp.toPx(), top + (h - label.size.height) / 2))
+                }
+            }
+        }
+
         // --- talasna forma ---
         drawRect(
             color = Color.White.copy(alpha = 0.06f),
@@ -750,8 +1120,8 @@ internal fun SongTimeline(
             val colW = 2.dp.toPx()
             var col = 0f
             while (col < size.width) {
-                val t0 = col / pxPerSec
-                val t1 = (col + colW) / pxPerSec
+                val t0 = start + col / pxPerSec
+                val t1 = start + (col + colW) / pxPerSec
                 var i0 = (t0 / duration * levels.size).toInt().coerceIn(0, levels.size - 1)
                 val i1 = (t1 / duration * levels.size).toInt().coerceIn(i0 + 1, levels.size)
                 var v = 0
@@ -761,7 +1131,7 @@ internal fun SongTimeline(
                     i0++
                 }
                 val h = (v / 255f * (waveH - 6.dp.toPx())).coerceAtLeast(1f)
-                val played = t0 < position
+                val played = t0 < now
                 drawRect(
                     color = if (played) Color.White.copy(alpha = 0.78f)
                             else Color.White.copy(alpha = 0.32f),
@@ -783,11 +1153,11 @@ internal fun SongTimeline(
         val draftNow = loopDraft
         val regionStart = draftNow?.first ?: loopStart
         val regionEnd = draftNow?.second ?: loopEnd
-            ?: loopStart?.let { a -> if (position > a) position else null }
+            ?: loopStart?.let { a -> if (now > a) now else null }
         val regionActive = draftNow != null || loopEnabled || (loopStart != null && loopEnd == null)
         if (regionStart != null && regionEnd != null && regionEnd > regionStart) {
-            val x0 = (regionStart * pxPerSec).toFloat()
-            val x1 = (regionEnd * pxPerSec).toFloat()
+            val x0 = xOf(regionStart)
+            val x1 = xOf(regionEnd)
             drawRect(
                 color = MazutRed.copy(alpha = if (regionActive) 0.38f else 0.18f),
                 topLeft = Offset(x0, waveTop), size = Size(x1 - x0, waveH),
@@ -799,18 +1169,68 @@ internal fun SongTimeline(
         }
 
         // --- glava za čitanje ---
-        val px = (position * pxPerSec).toFloat().coerceIn(0f, size.width)
-        drawLine(
-            color = Color.White, start = Offset(px, waveTop), end = Offset(px, waveTop + waveH),
-            strokeWidth = 1.5.dp.toPx() / 2,
-        )
-        drawCircle(color = MazutRed, radius = 5.dp.toPx(), center = Offset(px, waveTop + 1.dp.toPx()))
+        val px = xOf(now)
+        if (px >= -1f && px <= size.width + 1f) {
+            drawLine(
+                color = Color.White, start = Offset(px, waveTop), end = Offset(px, waveTop + waveH),
+                strokeWidth = 1.5.dp.toPx() / 2,
+            )
+            drawCircle(color = MazutRed, radius = 5.dp.toPx(), center = Offset(px, waveTop + 1.dp.toPx()))
+        }
+    }
+        // Zumirano: dugme za celu pesmu (gore levo na talasnoj formi, kao iOS).
+        if (span != null) {
+            Box(
+                Modifier
+                    .padding(start = 4.dp, top = RULER_HEIGHT + CHORD_HEIGHT + 4.dp)
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable { span = null; visibleStart = 0.0; follow = true; userZoomed = true }
+                    .semantics { contentDescription = "Show whole song" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_expand), contentDescription = null,
+                    tint = Color.White, modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+        // Krug kvinti (dole desno, kad pesma ima akorde) — iOS `wheelButton`.
+        if (chords?.chords?.any { it.root != null } == true) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable(onClick = onShowWheel)
+                    .semantics { contentDescription = "Circle of fifths" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_circle_fifths), contentDescription = null,
+                    tint = MazutRed, modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
 }
+
+/** Širina kućice akorda u kojoj ime stane (dp) — iOS `chordLabelWidth`. */
+private const val CHORD_LABEL_WIDTH = 36.0
+/** Dugi pritisak na akord (ms). */
+private const val HOLD_MS = 500L
+/** Najkraći vidljivi raspon pri najvećem zumu (s) — iOS `minSpan`. */
+private const val MIN_SPAN = 4.0
+/** Mesto glave u zumiranom prikazu, udeo širine — iOS `playheadFraction`. */
+private const val PLAYHEAD_FRACTION = 1.0 / 3
 
 private enum class RulerDrag { PENDING_CREATE, PENDING_MOVE, RESIZE_START, RESIZE_END }
 
 private val RULER_HEIGHT = 24.dp
+private val CHORD_HEIGHT = 22.dp
 private val WAVE_HEIGHT = 72.dp
 
 /**

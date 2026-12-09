@@ -67,8 +67,20 @@ object TempoDetector {
         val hop = 128
         val env = onsetEnvelope(x, hop)
         val t2 = System.nanoTime()
-        if (env.size <= 1000 || cancelled()) return null
-        val frameRate = rate / hop
+        if (cancelled()) return null
+        val bpm = tempo(env, rate / hop, cancelled)
+        Log.i(TAG, "profil: zvuk ${(t1 - t0) / 1_000_000} ms, envelopa ${(t2 - t1) / 1_000_000} ms, " +
+            "autokorelacija ${(System.nanoTime() - t2) / 1_000_000} ms")
+        return bpm
+    }
+
+    /**
+     * Tempo envelope početaka (`onsetEnvelope`) sa `frameRate` okvira/s — iOS
+     * `TempoDetector.tempo(envelope:frameRate:)`. Deli ga `ChordDetector`, kome
+     * trebaju i sami udarci, ne samo BPM.
+     */
+    internal fun tempo(env: FloatArray, frameRate: Double, cancelled: () -> Boolean = { false }): Double? {
+        if (env.size <= 1000) return null       // < ~6 s zvuka
 
         val global = bestTempo(env, 0, env.size, frameRate, RANGE_LO, RANGE_HI, true) ?: return null
 
@@ -83,8 +95,6 @@ object TempoDetector {
             bestTempo(env, start, start + win, frameRate, lo, hi, false)?.let(local::add)
             start += step
         }
-        Log.i(TAG, "profil: zvuk ${(t1 - t0) / 1_000_000} ms, envelopa ${(t2 - t1) / 1_000_000} ms, " +
-            "autokorelacija ${(System.nanoTime() - t2) / 1_000_000} ms")
         if (local.size < 3) return global
         local.sort()
         return local[local.size / 2]
@@ -105,7 +115,7 @@ object TempoDetector {
      * usko grlo sam `media.swcodec`. Usput nema ni dva puna
      * stereo bafera (~85 MB): svaki okvir ide pravo u svoj polu-uzorak.
      */
-    private fun readMono(file: File): Pair<FloatArray, Double>? {
+    internal fun readMono(file: File): Pair<FloatArray, Double>? {
         val probe = MediaExtractor()
         val format: MediaFormat
         try {
@@ -234,7 +244,7 @@ object TempoDetector {
         }
     }
 
-    private fun rms(x: FloatArray): Float {
+    internal fun rms(x: FloatArray): Float {
         var s = 0.0
         for (v in x) s += v.toDouble() * v
         return sqrt(s / x.size).toFloat()
@@ -242,7 +252,7 @@ object TempoDetector {
 
     // ---- envelopa početaka ----
 
-    private fun onsetEnvelope(x: FloatArray, hop: Int): FloatArray {
+    internal fun onsetEnvelope(x: FloatArray, hop: Int): FloatArray {
         val n = 512
         val bins = n / 2
         if (x.size <= n) return FloatArray(0)
@@ -357,7 +367,7 @@ object TempoDetector {
     }
 
     /** Kompleksni radix-2 FFT na mestu, unapred izračunati faktori. */
-    private class Fft(private val n: Int) {
+    internal class Fft(private val n: Int) {
         private val cosT = FloatArray(n / 2) { cos(2 * PI * it / n).toFloat() }
         private val sinT = FloatArray(n / 2) { (-sin(2 * PI * it / n)).toFloat() }
         private val rev = IntArray(n).also { r ->

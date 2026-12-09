@@ -51,6 +51,20 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlin { jvmToolchain(17) }
+
+    // Testovi na računaru (JVM): za sada samo poređenje ChordDetector-a sa iOS-om
+    // (conversion/chords_parity.sh prosleđuje putanje kao -P svojstva). Bez njih
+    // se test preskače. android.* klase se tu ne zovu, ali da slučajni `Log` ne
+    // obori test, stubovi vraćaju podrazumevane vrednosti.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.all { test ->
+            listOf("chordsStems", "chordsPrefix", "chordsExpected").forEach { k ->
+                project.findProperty(k)?.let { test.systemProperty(k, it) }
+            }
+            test.testLogging { showStandardStreams = true }
+        }
+    }
 }
 
 dependencies {
@@ -68,6 +82,10 @@ dependencies {
     // 1.5.4 jer traži Compose 1.7.3; 1.6+ vuče Compose 1.8+. Na API < 31 nema
     // RenderEffect-a, pa Haze tamo crta samo providnu podlogu.
     implementation("dev.chrisbanes.haze:haze:1.5.4")
+
+    testImplementation("junit:junit:4.13.2")
+    // org.json iz android.jar je u JVM testovima prazan stub — prava implementacija.
+    testImplementation("org.json:json:20240303")
 
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")

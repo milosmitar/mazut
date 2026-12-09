@@ -97,12 +97,11 @@ object PracticeStore {
 
 /**
  * Stanje vežbanja **otvorene** pesme — ono što iOS drži u `ContentView`
- * (`persistLoop`, `storedLoop`, `detectedBPM`, `songBPM`, `bpmBeforePlayer`).
+ * (`detectedBPM`, `songBPM`, `bpmBeforePlayer`).
  *
  * Živi na nivou procesa, kao `PlayerHolder`: rotacija pravi novu Activity, a
  * plejer (sa petljom i brzinom) i dalje svira — da ovo stoji u Compose stanju,
- * posle rotacije bi se zaboravilo da je pesma otvorena iz plejliste i sledeća
- * izmena petlje bi pregazila njenu sačuvanu petlju.
+ * posle rotacije bi se zaboravio izmereni tempo i tempo metronoma pre plejera.
  */
 object PracticeSession {
     private const val TAG = "MazutTempo"
@@ -110,15 +109,6 @@ object PracticeSession {
     /** Folder otvorene pesme; null kad plejer nije otvoren. */
     var dir: File? = null
         private set
-    /**
-     * Petlja se čuva i vraća samo kad je korisnik sam izabrao pesmu. Plejlista i
-     * pesme na koje je aplikacija sama prešla (mešanje, kraj pesme) počinju
-     * bez petlje i ne diraju sačuvanu — vežbačka petlja ne sme da zarobi
-     * puštanje plejliste (iOS `persistLoop`).
-     */
-    private var persistLoop = true
-    private var storedLoop: PracticeSettings.SavedLoop? = null
-
     var detectedBPM by mutableStateOf<Double?>(null)
         private set
     var songBPM by mutableStateOf<Int?>(null)
@@ -138,26 +128,26 @@ object PracticeSession {
     @Volatile private var generation = 0
 
     /**
-     * Posle `PlayerHolder.forFiles`: vrati brzinu, petlju (ako `persistLoop`)
-     * i tempo metronoma; tempo pesme koji još nije izmeren meri se u pozadini.
+     * Posle `PlayerHolder.forFiles`: vrati brzinu, petlju i tempo metronoma;
+     * tempo pesme koji još nije izmeren meri se u pozadini.
+     *
+     * Petlja se vraća odakle god da je pesma otvorena (biblioteka, plejlista,
+     * mešanje), ali uvek **isključena** — `enabled` iz fajla se zanemaruje.
+     * Ponavlja se tek kad je korisnik uključi, pa vežbačka petlja ne može da
+     * zarobi puštanje plejliste. Isto kao iOS (od 2026-12).
      */
     fun restore(
         context: Context,
         player: StemPlayer,
         stems: List<File>,
-        persistLoop: Boolean,
     ) {
         val d = stems.first().parentFile ?: return
         if (bpmBeforePlayer == null) bpmBeforePlayer = Metronome.bpm
         val gen = ++generation
         dir = d
-        this.persistLoop = persistLoop
         val saved = PracticeStore.load(d)
         player.setRate(saved.rate ?: 1f)
-        storedLoop = saved.abLoop
-        if (persistLoop) saved.abLoop?.let {
-            player.restoreLoop(it.start, it.end, it.enabled ?: false)
-        }
+        saved.abLoop?.let { player.restoreLoop(it.start, it.end, enabled = false) }
         Metronome.updateTempoScale(player.rate.toDouble())
 
         detectedBPM = saved.detectedBPM
@@ -204,11 +194,9 @@ object PracticeSession {
     fun save(player: StemPlayer) {
         val d = dir ?: return
         if (player.openedFor != d.path) return
-        val loop = if (persistLoop) {
-            player.loopStart?.let {
-                PracticeSettings.SavedLoop(it, player.loopEnd, if (player.loopEnabled) true else null)
-            }
-        } else storedLoop
+        val loop = player.loopStart?.let {
+            PracticeSettings.SavedLoop(it, player.loopEnd, if (player.loopEnabled) true else null)
+        }
         PracticeStore.save(d, PracticeSettings(
             rate = player.rate,
             detectedBPM = detectedBPM,

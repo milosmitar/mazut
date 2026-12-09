@@ -153,23 +153,40 @@ private fun KeyRow(title: String, value: String) {
 }
 
 /**
+ * Mesto akorda/tonaliteta na točku — iOS `WheelSpot`. Durovi su kvinta
+ * (7 polutonova) jedan od drugog, a 7·7 ≡ 1 (mod 12), pa ×7 pretvara klasu tona
+ * u mesto; mol stoji unutar svog paralelnog dura, tri polutona gore.
+ */
+data class WheelSpot(val index: Int, val minor: Boolean) {
+    companion object {
+        fun of(pitchClass: Int, minor: Boolean) =
+            WheelSpot((((if (minor) pitchClass + 3 else pitchClass) * 7) % 12), minor)
+    }
+}
+
+/**
  * Točak — iOS `FifthsWheel`. Okreće se tako da izabrani tonalitet stoji gore;
  * natpisi ostaju uspravni. Dodir se preračuna u (indeks, prsten) uz
- * oduzimanje trenutnog okreta.
+ * oduzimanje trenutnog okreta. U plejeru (`ChordWheelSheet`) dobija i akord
+ * koji svira (ispunjen) i sledeći (uokviren); tonalitet pesme je tada samo
+ * obojen. `select` null = točak samo prikazuje.
  */
 @Composable
-private fun FifthsWheel(
+internal fun FifthsWheel(
     position: Int,
     isMinor: Boolean,
     rotation: Float,
-    select: (Int, Boolean) -> Unit,
+    select: ((Int, Boolean) -> Unit)?,
     modifier: Modifier,
+    current: WheelSpot? = null,
+    next: WheelSpot? = null,
 ) {
     val measurer = rememberMeasurer()
     val rotationNow by rememberUpdatedState(rotation)
     val selectNow by rememberUpdatedState(select)
     Canvas(
-        modifier.pointerInput(Unit) {
+        modifier.pointerInput(select != null) {
+            if (select == null) return@pointerInput
             detectTapGestures { p ->
                 val c = Offset(size.width / 2f, size.height / 2f)
                 val radius = min(size.width, size.height) / 2f
@@ -177,7 +194,7 @@ private fun FifthsWheel(
                 if (r < INNER_IN || r > 1f) return@detectTapGestures
                 val deg = Math.toDegrees(atan2((p.y - c.y).toDouble(), (p.x - c.x).toDouble())).toFloat()
                 val i = (((deg + 90f - rotationNow) / 30f).roundToInt() % 12 + 12) % 12
-                selectNow(i, r < OUTER_IN)
+                selectNow?.invoke(i, r < OUTER_IN)
             }
         }
     ) {
@@ -185,8 +202,14 @@ private fun FifthsWheel(
         val c = Offset(size.width / 2f, size.height / 2f)
         val border = Color.Black.copy(alpha = 0.35f)
 
+        fun isLit(i: Int, minor: Boolean) =
+            if (current != null) current == WheelSpot(i, minor) else i == position && minor == isMinor
+
+        // Lit: akord koji svira, ili (bez njega) izabrani tonalitet; tonika
+        // pored akorda koji svira je za stepen tamnija.
         fun fill(i: Int, minor: Boolean): Color {
-            if (i == position && minor == isMinor) return MazutRed
+            if (isLit(i, minor)) return MazutRed
+            if (current != null && i == position && minor == isMinor) return MazutRed.copy(alpha = 0.55f)
             val distance = min((i - position + 12) % 12, (position - i + 12) % 12)
             return if (distance <= 1) MazutRed.copy(alpha = 0.32f) else Color.White.copy(alpha = 0.07f)
         }
@@ -207,6 +230,10 @@ private fun FifthsWheel(
                 drawPath(path, border, style = Stroke(1.dp.toPx()))
             }
         }
+        next?.let { n ->
+            val path = sector(n.index, if (n.minor) INNER_IN else OUTER_IN, if (n.minor) OUTER_IN else 1f)
+            drawPath(path, MazutRed, style = Stroke(3.dp.toPx()))
+        }
         for (i in 0 until 12) {
             for (minor in listOf(false, true)) {
                 val mid = radius * (if (minor) (INNER_IN + OUTER_IN) / 2 else (OUTER_IN + 1f) / 2)
@@ -215,7 +242,7 @@ private fun FifthsWheel(
                 val names = if (minor) KeyTheory.minors else KeyTheory.majors
                 val alternate = (if (minor) KeyTheory.minorAlternates else KeyTheory.majorAlternates)[i]
                 val suffix = if (minor) "m" else ""
-                val lit = i == position && minor == isMinor
+                val lit = isLit(i, minor)
                 val color = if (lit) Color.White else Color.White.copy(alpha = 0.9f)
                 val main = prettyNote(names[i]) + suffix
                 if (alternate == null) {

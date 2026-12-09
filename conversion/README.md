@@ -513,3 +513,36 @@ Vokal 0.3 je izabran na IWIA **pre** ostalih pesama, a na četiri nove je potvr�
 (+7.7, +4.2, +3.5, ±0). 0.5 je u granicama šuma, pa je ostala unapred izabrana vrednost.
 Kazna za promenu i bas su na platou. Aplikacija: `ChordDetector.version = 2`, a izlaz je
 identičan prototipu na svih šest pesama.
+
+### ✗ NNLS hroma ne pomaže (2026-12-03)
+
+`--nnls` (Mauch & Dixon 2010, kao Chordino): okvir polutonskog spektra se rastavlja na
+note sa alikvotima (`decay^(h−1)`, Lawson–Hanson NNLS), a hroma je zbir jačina nota.
+Ideja je bila da se uklone alikvoti, pa da A prestane da liči na C♯m (peti alikvot A je
+C♯) i Bm na B. Na 6 pesama (`chords_bench.sh`):
+
+| varijanta | prosek |
+|---|---|
+| stara hroma (podrazumevano) | **78.1** |
+| `--nnls` (šablon sa alikvotima) | 75.0 |
+| `--nnls --harmonics 1` (binarni šablon, alikvote je već skinuo NNLS) | 77.3 |
+| `--nnls --no-whiten --harmonics 1` (najbolja NNLS varijanta) | 77.6 |
+| `--nnls --nnls-decay 0.6 / 0.8 / 0.9 --harmonics 1` | 77.3 / 76.5 / 72.6 |
+
+Ni ciljane greške se ne smanjuju. FWBF A → C♯m: 15.8 → 17.4 s. IWIA Bm → B: 7.8 → 8.5 s,
+A → Am: 6.0 → 7.8 s. Te greške dakle **ne prave alikvoti**: harmonski stemovi u tim
+delovima zaista ističu tercu (isti zaključak kao test bez basa). NNLS ostaje u prototipu
+kao isključena opcija (`Params.nnls`), a u aplikaciju ne ide.
+(Kasnije je u solver dodato blokiranje promenljive koja odmah ispadne, standardno za
+Lawson–Hanson, da ne bi vrteo isti indeks do kraja budžeta iteracija. Brojevi su posle
+toga **identični**, znači da se to na ovim pesmama nije dešavalo i tabela važi.)
+
+**Zaključak za klasičnu metodu:** podešeni su vokal (+3.2), bas, kazna za promenu i
+bonus za tonalitet. Bonus 0.1 daje +0.6, ali u suprotnim smerovima po pesmama, a 0.15 već
+obara „You're My Best Friend" za 6 poena. NNLS je isproban i odbačen. Prelazi po krugu
+kvinti nisu probani: literatura očekuje 1–3 poena, a ne gađaju dur/mol grešku. Dalji
+pomak traži neuronski model. U aplikaciji je za preostale greške ručna ispravka.
+
+Napomena za merenje iz zsh-a: `chords_bench.sh $SONGS $a` sa `a="--nnls --harmonics 1"`
+šalje **jedan** argument (zsh ne deli reči), prototip ga ignoriše i daje osnovni rezultat.
+Koristiti `${=a}` ili navesti opcije direktno.

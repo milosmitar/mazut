@@ -212,15 +212,31 @@ final class StemMixerEngine {
 
     // MARK: - Transport
 
+    /// A play() waiting for the session to activate (asynchronous on iOS 27+).
+    /// pause/stop bump `playRequest`, which drops it.
+    private(set) var isStarting = false
+    private var playRequest = 0
+
     func play() {
-        guard isLoaded, !isPlaying else { return }
+        guard isLoaded, !isPlaying, !isStarting else { return }
         // Timing of the blocking parts (session activation, engine start), to pin
         // down slow resumes after returning from another app. Console: subsystem
         // com.tarmi.Mazut, category "transport".
         let t0 = CFAbsoluteTimeGetCurrent()
+        playRequest &+= 1
+        let request = playRequest
+        isStarting = true
+        AudioSessionHandoff.activatePlayback { [weak self] _ in
+            guard let self, request == self.playRequest else { return }
+            self.isStarting = false
+            guard self.isLoaded, !self.isPlaying else { return }
+            self.startPlayback(sessionStart: t0)
+        }
+    }
+
+    private func startPlayback(sessionStart t0: CFAbsoluteTime) {
         let wasRunning = engine.isRunning
         do {
-            configureSession()
             let t1 = CFAbsoluteTimeGetCurrent()
             if !engine.isRunning { try engine.start() }
             let t2 = CFAbsoluteTimeGetCurrent()
@@ -243,6 +259,8 @@ final class StemMixerEngine {
     }
 
     func pause() {
+        playRequest &+= 1   // drops a play() still waiting for the session
+        isStarting = false
         guard isPlaying else { return }
         // Remember where we stopped before halting the nodes.
         seekFrame = currentFrame()
@@ -254,15 +272,23 @@ final class StemMixerEngine {
         pendingLoopRestart?.cancel()
         pendingLoopRestart = nil
         stopDisplayTimer()
+        // Paused in the background (lock screen): the app may now be suspended
+        // and the system can deactivate the session without telling us, so the
+        // next play (also from the lock screen) must activate it again.
+        if UIApplication.shared.applicationState == .background {
+            AudioSessionHandoff.noteActive(false)
+        }
         updateNowPlayingInfo()
         liveActivity.update(state: activityState())
     }
 
     func togglePlayPause() {
-        isPlaying ? pause() : play()
+        isPlaying || isStarting ? pause() : play()
     }
 
     func stop() {
+        playRequest &+= 1
+        isStarting = false
         isPlaying = false
         activePlayers().forEach { $0.stop() }
         engine.stop()
@@ -626,20 +652,42 @@ final class StemMixerEngine {
     /// Current position in song frames. The reference player's sampleTime counts
     /// frames played since the last schedule; with a loop that's [seekFrame→B)
     /// then repeating [A→B), so it's folded back into the loop.
-    private func currentFrame() -> AVAudioFramePosition {
+    private func currentFrame(extrapolated: Bool = false) -> AVAudioFramePosition {
         guard let player = activePlayers().first,
               let nodeTime = player.lastRenderTime,
               let playerTime = player.playerTime(forNodeTime: nodeTime)
         else { return seekFrame }
         // Before a scheduled `play(at:)` start arrives, sampleTime is negative;
         // don't let the position (and thus seekFrame) drop below zero.
-        let elapsed = max(0, playerTime.sampleTime)
+        var elapsed = max(0, playerTime.sampleTime)
+        // lastRenderTime only moves once per render buffer (~10–23 ms), so a
+        // reading jumps in buffer-sized steps. For drawing, add the time since that
+        // render (at the playback rate: player frames are song frames).
+        if extrapolated, isPlaying, playerTime.sampleTime > 0, nodeTime.isHostTimeValid {
+            let since = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                - AVAudioTime.seconds(forHostTime: nodeTime.hostTime)
+            // The render's host time may sit slightly ahead of now (it can mark when
+            // the buffer is heard), so `since` can be negative; either way
+            // S + since·rate is continuous across buffers. A stale render: skip.
+            if abs(since) < 0.2 {
+                elapsed = max(0, elapsed + AVAudioFramePosition(since * playerTime.sampleRate * Double(rate)))
+            }
+        }
         guard let loop = scheduledLoop, loop.end > loop.start else {
             return max(0, seekFrame + elapsed)
         }
         let leadIn = max(0, loop.end - seekFrame)
         if elapsed < leadIn { return seekFrame + elapsed }
         return loop.start + (elapsed - leadIn) % (loop.end - loop.start)
+    }
+
+    /// Playback position for drawing at display rate (`TimelineView(.animation)`):
+    /// advances smoothly between render buffers, unlike `currentTime`, which the
+    /// 30 ms timer samples from buffer-sized steps (visible as jitter when the
+    /// timeline is zoomed and scrolls under the playhead).
+    func displayTime() -> TimeInterval {
+        guard isPlaying, sampleRate > 0 else { return currentTime }
+        return min(Double(currentFrame(extrapolated: true)) / sampleRate, duration)
     }
 
     private func startDisplayTimer() {
@@ -681,14 +729,6 @@ final class StemMixerEngine {
             .map { "\($0.portType.rawValue)" }.joined(separator: ",")
         #else
         "mac"
-        #endif
-    }
-
-    private func configureSession() {
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
         #endif
     }
 
@@ -790,6 +830,7 @@ final class StemMixerEngine {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
+                AudioSessionHandoff.noteActive(false)   // the system took the session
                 self.pause()
             case .ended:
                 // Resume only if the system says to (e.g. call ended).
@@ -800,6 +841,37 @@ final class StemMixerEngine {
             @unknown default:
                 break
             }
+        }
+        // Back from the background with nothing playing: the system may have
+        // deactivated the session while the app was suspended, and since
+        // iOS 14.5 such interruptions aren't delivered. Trust the flag no
+        // longer; the next play activates again.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isPlaying, !self.isStarting else { return }
+            AudioSessionHandoff.noteActive(false)
+        }
+        // Off to the background with nothing playing: same reason — the session
+        // may be deactivated while suspended, and a lock-screen play must not
+        // trust the flag.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isPlaying, !self.isStarting else { return }
+            AudioSessionHandoff.noteActive(false)
+        }
+        // Media services reset: every session is gone, ours included.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { _ in
+            AudioSessionHandoff.noteActive(false)
         }
         // Headphones unplugged / Bluetooth dropped → pause (standard behavior).
         NotificationCenter.default.addObserver(

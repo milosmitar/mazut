@@ -6,7 +6,7 @@
 // Upotreba:
 //   /tmp/chords_dev <folder sa stemovima> [--prefix P] [--lab ref.lab] [--offset s]
 //                   [--lab-out out.lab] [--json out.json] [--beats] [--vocals w]
-//                   [--bass-weight w] [--bass-inv w] [--switch w]   (Params, za merenja)
+//                   [--bass-weight w] [--bass-inv w] [--switch w] [--key-bonus w]   (Params, za merenja)
 //   /tmp/chords_dev --synth          sintetički test sa poznatim akordima
 //
 // Stemovi se traže kao <folder>/<P><stem>.{m4a,wav}, stem ∈ bass drums guitar piano other
@@ -51,6 +51,14 @@ struct Params {
     var noChordScore: Float = 0.15
     var silenceDb: Float = -35  // ispod (u odnosu na najglasniji udarac) → N
     var vocalsWeight: Float = 0.3 // 6 anotiranih pesama: prosek 74.9 → 78.1 % (README)
+    // NNLS hroma (Mauch & Dixon 2010) umesto direktnog savijanja spektra.
+    var nnls = false
+    var nnlsDecay: Float = 0.7  // amplituda h-tog alikvota u profilu note: decay^(h-1)
+    var nnlsWhiten = true       // spektar pre NNLS: (s − lokalni prosek) / lokalna devijacija, ≥ 0
+    var harmSpec = 36...108     // NNLS: opseg spektra (alikvoti nota idu iznad nota)
+    var harmNotes = 36...96
+    var bassSpec = 24...84
+    var bassNotes = 24...60
 }
 var P = Params()
 
@@ -402,6 +410,129 @@ func chroma(semi: [Float], frames: Int, midi: ClosedRange<Int>) -> [Float] {
     return out
 }
 
+// MARK: - NNLS hroma (Mauch & Dixon 2010, „approximate transcription")
+
+/// Okvir polutonskog spektra y ≈ E·a, a ≥ 0: kolona E za notu n je njen harmonijski niz
+/// (decay^(h−1) na polutonu n + round(12·log2 h)). Rešenje a su jačine nota bez alikvota.
+/// Zato peti alikvot A (C♯) više ne izgleda kao C♯, i A ne liči na C♯m ili Am.
+/// Hroma = zbir a po klasi tona, za note u `fold`.
+func nnlsChroma(mag: [Float], frames: Int, n: Int, spec: ClosedRange<Int>, notes: ClosedRange<Int>,
+                fold: ClosedRange<Int>, tuningCents: Double) -> [Float] {
+    let semi = semitoneSpectrum(mag: mag, frames: frames, n: n, midi: spec, tuningCents: tuningCents)
+    let rows = spec.count, cols = notes.count
+    // Rečnik E [rows × cols].
+    var E = [Double](repeating: 0, count: rows * cols)
+    for (j, note) in notes.enumerated() {
+        var h = 1
+        while true {
+            let p = note + Int((12 * log2(Double(h))).rounded())
+            guard p <= spec.upperBound else { break }
+            if p >= spec.lowerBound { E[(p - spec.lowerBound) * cols + j] += pow(Double(P.nnlsDecay), Double(h - 1)) }
+            h += 1
+        }
+    }
+    // G = EᵀE (zajednička za sve okvire).
+    var G = [Double](repeating: 0, count: cols * cols)
+    for a in 0..<cols { for b in 0..<cols {
+        var sum = 0.0
+        for r in 0..<rows { sum += E[r * cols + a] * E[r * cols + b] }
+        G[a * cols + b] = sum
+    } }
+    var out = [Float](repeating: 0, count: frames * 12)
+    var y = [Double](repeating: 0, count: rows), rhs = [Double](repeating: 0, count: cols)
+    for f in 0..<frames {
+        for r in 0..<rows { y[r] = Double(semi[f * rows + r]) }
+        if P.nnlsWhiten {
+            let src = y
+            for r in 0..<rows {
+                let a = max(0, r - 9), b = min(rows - 1, r + 9)
+                var m = 0.0, v = 0.0
+                for k in a...b { m += src[k] }
+                m /= Double(b - a + 1)
+                for k in a...b { v += (src[k] - m) * (src[k] - m) }
+                let sd = (v / Double(b - a + 1)).squareRoot()
+                y[r] = sd > 0 ? max(0, (src[r] - m) / sd) : 0
+            }
+        }
+        for c in 0..<cols {
+            var sum = 0.0
+            for r in 0..<rows { sum += E[r * cols + c] * y[r] }
+            rhs[c] = sum
+        }
+        let x = nnls(G: G, b: rhs, n: cols)
+        for (j, note) in notes.enumerated() where fold.contains(note) {
+            out[f * 12 + note % 12] += Float(x[j])
+        }
+    }
+    return out
+}
+
+/// Lawson–Hanson NNLS nad normalnim jednačinama: min ½xᵀGx − bᵀx, x ≥ 0.
+func nnls(G: [Double], b: [Double], n: Int) -> [Double] {
+    var x = [Double](repeating: 0, count: n)
+    var passive = [Bool](repeating: false, count: n)
+    let tol = 1e-10 * max(1e-30, b.map(abs).max() ?? 0)
+    var iterations = 0
+    func solvePassive() -> (idx: [Int], z: [Double])? {
+        let idx = (0..<n).filter { passive[$0] }
+        let k = idx.count
+        var A = [Double](repeating: 0, count: k * k), rhs = idx.map { b[$0] }
+        for (r, i) in idx.enumerated() { for (c, j) in idx.enumerated() { A[r * k + c] = G[i * n + j] } }
+        // Cholesky (A je simetrična, pozitivno definitna za nezavisne kolone; mali ridge za svaki slučaj).
+        for i in 0..<k { A[i * k + i] += 1e-9 * max(1, A[i * k + i]) }
+        for c in 0..<k {
+            var d = A[c * k + c]
+            for t in 0..<c { d -= A[c * k + t] * A[c * k + t] }
+            guard d > 0 else { return nil }
+            let l = d.squareRoot()
+            A[c * k + c] = l
+            for r in (c + 1)..<max(c + 1, k) {
+                var v = A[r * k + c]
+                for t in 0..<c { v -= A[r * k + t] * A[c * k + t] }
+                A[r * k + c] = v / l
+            }
+        }
+        for r in 0..<k { var v = rhs[r]; for t in 0..<r { v -= A[r * k + t] * rhs[t] }; rhs[r] = v / A[r * k + r] }
+        for r in stride(from: k - 1, through: 0, by: -1) {
+            var v = rhs[r]; for t in (r + 1)..<max(r + 1, k) { v -= A[t * k + r] * rhs[t] }; rhs[r] = v / A[r * k + r]
+        }
+        return (idx, rhs)
+    }
+    // Promenljive koje su upravo ušle i odmah ispale (z_j ≤ tol, npr. zbog ridge-a ili
+    // zaokruživanja): ne biraju se ponovo dok se x ne promeni. Bez ovoga bi spoljna
+    // petlja birala isti indeks dok ne potroši budžet iteracija i vratila nedovršeno x.
+    var blocked = Set<Int>()
+    while iterations < 3 * n {
+        // Gradijent w = b − Gx; najveći pozitivan van pasivnog skupa ulazi.
+        var j = -1, best = tol
+        for i in 0..<n where !passive[i] && !blocked.contains(i) {
+            var w = b[i]
+            for t in 0..<n where x[t] != 0 { w -= G[i * n + t] * x[t] }
+            if w > best { best = w; j = i }
+        }
+        guard j >= 0 else { break }
+        passive[j] = true
+        let before = x
+        while iterations < 3 * n {
+            iterations += 1
+            guard let (idx, z) = solvePassive() else { passive[j] = false; return x }
+            if z.allSatisfy({ $0 > tol }) {
+                for (k, i) in idx.enumerated() { x[i] = z[k] }
+                break
+            }
+            var alpha = 1.0
+            for (k, i) in idx.enumerated() where z[k] <= tol {
+                let d = x[i] - z[k]
+                if d > 0 { alpha = min(alpha, x[i] / d) }
+            }
+            for (k, i) in idx.enumerated() { x[i] += alpha * (z[k] - x[i]) }
+            for i in idx where x[i] <= tol { x[i] = 0; passive[i] = false }
+        }
+        if !passive[j] && x == before { blocked.insert(j) } else { blocked.removeAll() }
+    }
+    return x
+}
+
 // MARK: - Tonalitet (Krumhansl–Kessler)
 
 let kkMajor: [Float] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
@@ -468,11 +599,19 @@ func analyze(harmonic: [Float], bass: [Float], rhythm: [Float]) -> Analysis {
     let n = P.stftN, sh = P.stftHop
     let (hm, hFrames) = stftMag(harmonic, n: n, hop: sh)
     let tuning = estimateTuning(mag: hm, frames: hFrames, n: n)
-    let hChroma = chroma(semi: semitoneSpectrum(mag: hm, frames: hFrames, n: n, midi: P.harmMidi,
-                                                tuningCents: tuning), frames: hFrames, midi: P.harmMidi)
     let (bm, bFrames) = stftMag(bass, n: n, hop: sh)
-    let bChroma = chroma(semi: semitoneSpectrum(mag: bm, frames: bFrames, n: n, midi: P.bassMidi,
+    let hChroma: [Float], bChroma: [Float]
+    if P.nnls {
+        hChroma = nnlsChroma(mag: hm, frames: hFrames, n: n, spec: P.harmSpec, notes: P.harmNotes,
+                             fold: P.harmMidi, tuningCents: tuning)
+        bChroma = nnlsChroma(mag: bm, frames: bFrames, n: n, spec: P.bassSpec, notes: P.bassNotes,
+                             fold: P.bassMidi, tuningCents: tuning)
+    } else {
+        hChroma = chroma(semi: semitoneSpectrum(mag: hm, frames: hFrames, n: n, midi: P.harmMidi,
+                                                tuningCents: tuning), frames: hFrames, midi: P.harmMidi)
+        bChroma = chroma(semi: semitoneSpectrum(mag: bm, frames: bFrames, n: n, midi: P.bassMidi,
                                                 tuningCents: tuning), frames: bFrames, midi: P.bassMidi)
+    }
     lap("hroma")
 
     // Po udarcu: prosek okvira čiji centar (f·hop) pada u [b_i, b_i+1).
@@ -758,9 +897,14 @@ if let w = option("--vocals"), let v = Float(w) { P.vocalsWeight = v }
 if let w = option("--bass-weight"), let v = Float(w) { P.bassWeight = v }
 if let w = option("--bass-inv"), let v = Float(w) { P.bassInversion = v }
 if let w = option("--switch"), let v = Float(w) { P.switchPenalty = v }
+if let w = option("--key-bonus"), let v = Float(w) { P.keyBonus = v }
+if flag("--nnls") { P.nnls = true }
+if let w = option("--nnls-decay"), let v = Float(w) { P.nnlsDecay = v }
+if flag("--no-whiten") { P.nnlsWhiten = false }
+if let w = option("--harmonics"), let v = Int(w) { P.harmonics = v }
 let showBeats = flag("--beats")
 guard let dir = args.first else {
-    print("upotreba: chords_dev <folder> [--prefix P] [--lab ref.lab] [--offset s] [--lab-out f] [--json f] [--beats] [--vocals w]\n          [--bass-weight w] [--bass-inv w] [--switch w]\n          chords_dev --synth")
+    print("upotreba: chords_dev <folder> [--prefix P] [--lab ref.lab] [--offset s] [--lab-out f] [--json f] [--beats] [--vocals w]\n          [--bass-weight w] [--bass-inv w] [--switch w] [--key-bonus w]\n          chords_dev --synth")
     exit(1)
 }
 
