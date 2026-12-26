@@ -82,7 +82,7 @@ struct ContentView: View {
     #if DEBUG
     @Environment(\.openURL) private var openURL
     /// External source for songs (opens in the browser). Debug builds only: it
-    /// must not be compiled into anything that goes to App Store Connect.
+    /// must not be compiled into a build meant for App Store review.
     private let downloadURL = URL(string: "https://st-tancpol.ru/music")!
     #endif
 
