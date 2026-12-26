@@ -140,9 +140,13 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    video (picked via `PhotosPicker`, copied into the library's `Media/` folder)
    or a YouTube link (`ClipSource.youtube(videoID:)`). Folders/clips persist as JSON in
    `LearningStore` (mirrors `PlaylistStore`) under `<Application Support>/MazutLearning/`.
-   It syncs through iCloud Documents (container `iCloud.com.tarmi.Mazut`, `Mazut/Mazut.entitlements`,
-   on since 2026-12-26): `prepare()` moves the local library into the container once; signed out of
-   iCloud it stays local. Songs, notes, chord edits and playlists are **not** synced.
+   iCloud sync is **manual** and still hidden (`LearningSync.isOffered = false`, not yet tried on real
+   devices; add it to the in-app privacy policy when turning it on): the button in the tab's header runs `LearningCloudSync` (iCloud Documents,
+   container `iCloud.com.tarmi.Mazut`, folder `MazutLearningSync/`). The local library stays primary; the
+   merge is a union by id where only `deletedIDs` removes, with titles/order taken from the side that
+   changed since `last-sync.json`. The container's `MazutLearning/` folder is a leftover of a one-day
+   automatic sync (2026-12-26); `restoreAutomaticLibrary` moves it back into the app once. Songs, notes,
+   chord edits and playlists are **not** synced.
    This is the **only feature in the app that touches the network**: YouTube playback embeds the standard iframe player in a `WKWebView`
    (`YouTubePlayerView`) since there's no way to get a directly playable URL from a YouTube
    link without violating its terms; thumbnails/titles come from YouTube's public

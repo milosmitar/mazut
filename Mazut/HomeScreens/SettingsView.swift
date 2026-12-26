@@ -123,15 +123,13 @@ struct PrivacyPolicyView: View {
 
     private let items: [Item] = [
         Item(title: "Summary",
-             body: "Mazut has no accounts, no ads and no analytics. Your music stays on your device, and your Learning library is kept in your own iCloud if you use it. We do not collect, sell or share any personal data."),
+             body: "Mazut has no accounts, no ads and no analytics. Your music, recordings and lessons stay on your device. We do not collect, sell or share any personal data."),
         Item(title: "Your music",
              body: "Songs you import are separated into stems entirely on your device. Audio files and stems are stored only in the app's private storage and are never uploaded anywhere. Deleting a song, or the app, removes them."),
         Item(title: "Microphone",
              body: "The microphone is used only while you use the timing check in the Metronome or the Find the Note drill. Sound is analyzed in real time on your device and is never recorded to a file or sent anywhere. You can turn microphone access off at any time in Settings › Mazut."),
         Item(title: "Photos and files",
              body: "Videos, photos and documents you add to the Learning tab are copied into the app's private storage. From videos you import as songs, only the sound is used. Mazut only sees the items you pick yourself or send to it from another app."),
-        Item(title: "iCloud",
-             body: "If you are signed in to iCloud, your Learning folders and the files in them are stored in your own iCloud account, so they appear on your other devices. We have no access to them. You can turn this off in the iCloud section of the Settings app. Songs and stems are not synced."),
         Item(title: "YouTube",
              body: "YouTube links you add are played with YouTube's standard embedded player, and their titles and thumbnails are loaded from YouTube. When you do this, YouTube receives the request just as it would in a browser, and its own privacy policy applies (policies.google.com/privacy)."),
         Item(title: "Links to other websites",
