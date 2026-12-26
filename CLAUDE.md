@@ -114,6 +114,18 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    where the parameters are tuned and scored against Isophonics annotations — change the
    prototype first, measure, then copy into the app and bump `version`; the two must give
    identical output (checked by compiling the app's file into a CLI harness).
+   Notes: what the user writes while working a song out by ear (both platforms, same `notes.json`) — `SongNote`
+   (`Mazut/Audio/`; a guitar/bass tab as columns of frets, **deliberately without rhythm**, plus
+   text; techniques are `TabTechnique`s on a note, where slide direction and hammer-on vs
+   pull-off are derived from the previous note on the string, not stored) tied to a stretch of the song, a
+   point, or the whole song (`start` nil), in `<hash>/notes.json`. `SongNotesView.swift` has the
+   sheet (list + editor with a neck to tap on) and `SongNotebook`, the open song's notes; every
+   edit is saved at once, so dismissing the sheet or a song change loses nothing. Notes that
+   can't be decoded are kept in a `notes-unreadable-*.json`, never overwritten, and the sheet says
+   so until the user confirms (then renamed `notes-kept-*`): it is hand-written data. Player sheets open through `presentPlayerSheet` (one sheet at a
+   time; notes and `ChordWheelSheet` both leave the player usable behind them). `SongTimelineView`
+   shows a note lane only when there are notes with a place; tapping one makes its stretch the running loop
+   (replacing the song's saved loop) and opens it.
 5. `ContentView` — single SwiftUI view: library list, file importer, transport, stem mixer.
 6. `Mazut/Learning/` — the "Learning" tab: user-created folders of lesson clips, each a local
    video (picked via `PhotosPicker`, copied into the library's `Media/` folder)
@@ -139,6 +151,31 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    `TimingCoach.swift`) takes it out: blank ~7.5 ms around the tick, subtract a learned
    template for the next 80 ms. Other loud routes (AirPlay, HDMI, car, Mac) and the Drums
    sound over a speaker are refused.
+
+9. Import and demo songs. `ContentView.importSongs` queues `ImportSource`s (audio or video files,
+   videos from the photo library) and `runImports` separates them one by one: a failed song doesn't
+   stop the rest, one song opens in the player, several only land in the library. "Open in Mazut"
+   (`CFBundleDocumentTypes` in `Mazut/Info.plist`) goes through `SongInbox`, because a file can
+   arrive while the intro is still up and `ContentView` doesn't exist. Video sound is read with
+   `AVAssetReader` (max 15 min, both platforms). A cancelled or failed separation deletes its cache
+   folder — all six files exist from the start, so it would otherwise pass for a finished song.
+   Leaving the app **pauses** the separation (`ForegroundGate`): iPhones give no GPU in the
+   background. A segment during which the app left is dropped and repeated with a reloaded model.
+   Running on the CPU in the background was considered and rejected: `.cpuOnly` gives 9.2 dB with the
+   shipped fp16 model (GPU 56.9, same segment, measured on a Mac 2026-12-23) and is ~4.7x slower.
+   Picked songs are first copied to `<Application Support>/MazutImports/`, so the queue also survives
+   iOS killing the app (`resumeImports`; the interrupted song starts over). `.attempt` marks the song
+   in progress; it is written only in the foreground and cleared on going to the background: still there at launch = the app crashed on
+   that song, which is then dropped instead of crashing every launch. `.unfinished` in a song's cache
+   folder means its stems are partial; `StemCache.stems(for:)` ignores such a folder. It is removed last,
+   after the name, artist and cover are saved: a cache hit never adds them later. All GPU work, loading the
+   model included, goes through `inForeground`, which repeats whatever the app left in the middle of.
+   `Mazut/Demo/` holds two demo songs **already separated** (`demo-<slug>-<stem>.m4a`, Git LFS, plus
+   `demo-songs.json`); Android packs the same folder as assets. `DemoSongs` copies them into the
+   library once (remembered per song), so a deleted demo stays deleted. Only recordings licensed for commercial use *and*
+   adaptation (CC BY, CC0; not NC or ND) may go there, and each must stay credited (iOS Settings ›
+   Music Credits, Android "Demo song credits" under the list). Stems must be 44.1 kHz stereo:
+   `afconvert` silently drops to 24 kHz at low bit rates.
 
 ### Known traps (do not regress)
 - **Timing check over the speaker — what already failed, measured on a device** (details in
@@ -180,7 +217,7 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
   main thread (Thread Performance Checker flags them), so `activatePlayback` skips a category
   already set and a session already active (`isActive`, cleared on interruptions, media reset
   and returning to the foreground idle; a stale async activation is dropped by `generation`),
-  and activates asynchronously on iOS 27+. `StemMixerEngine.play()` therefore starts in the
+  and activates with `setActive(true)` on a private serial queue — not iOS 27's `activate(options:)`, suspected (not yet confirmed in the log) of making play wait up to ~2 min after returning from the background. `StemMixerEngine.play()` therefore starts in the
   completion: `isStarting` until then, and pause/stop/load drop a pending start (`playRequest`).
   Anything deciding whether a song is sounding checks `isPlaying || isStarting`.
   Don't add a bare `setActive(true)` to a play path.
@@ -223,7 +260,8 @@ android/core/          portable C++17, no dependencies
 
 android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 cache, JNI
   SeparationService   foreground service (dataSync) + partial wake lock
-  SeparationBus       separation state, held outside the Activity
+  SeparationBus       separation state and the queue of songs, held outside the Activity
+  DemoSongs           copies the bundled demo songs into the library ≙ DemoSongs.swift
   StemPlayer          6-stem synchronized playback, speed, A–B loop ≙ StemMixerEngine
   Practice            practice.json + PracticeSession   ≙ PracticeSettings + ContentView
   TempoDetector       song BPM from the drums stem      ≙ TempoDetector.swift
@@ -232,6 +270,8 @@ android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 ca
   ChordDetector       chords per beat, line-for-line port ≙ ChordDetector.swift
   ChordTrack          ChordTrack + ChordStore (chords-v1.json, chord-edits.json)
   ChordSession        the open song's chords: background analysis, cache, edits
+  SongNote            tab notes + notes.json, same schema and rules as iOS SongNote.swift
+  NoteSession         the open song's notes, saved on every edit ≙ SongNotebook
   Playlists           playlists.json, same schema as iOS Playlist.swift
   Metronome           click / drum grooves, ported from Metronome.swift (no timing check)
   Learning            MazutLearning/folders.json, same schema as iOS LearningStore
@@ -244,7 +284,8 @@ android/app/          Kotlin: MediaCodec decode, AAC/WAV stem writing, SHA256 ca
                       AddToPlaylistSheet, PlayerScreen (timeline + 6 faders),
                       LearningScreen (folders + YouTube links), LearningKit,
                       ChordsScreen, CircleOfFifthsScreen, ScalesScreen, NoteTrainerScreen,
-                      ChordSheets (circle of fifths + chord correction from the player)
+                      ChordSheets (circle of fifths + chord correction from the player),
+                      NotesSheet (notes list + tab editor; modal, unlike iOS)
   MainActivity        four tabs, the player over them, the queue, the adb switches
   ./run.sh            build + install + push the model + launch + follow the log
   src/androidTest/    Compose UI tests (timeline gestures) — see "Playback"
@@ -405,18 +446,44 @@ cached song without separating, `--es chordsheet wheel|edit` opens that sheet,
 `adb shell "am start … --es song 'another brick'"` — otherwise `am` takes the second word
 for a URI and silently drops every switch after it. The phone's log buffer is 256 KB and
 rolls over in seconds; `adb logcat -G 16M` before a long run.
+Notes: `--es songnotes list|edit` opens the sheet. `SongNoteTest` (JVM) covers the tab rules and the
+JSON; change them together with iOS `SongNote.swift`. `SongNotesTest` (instrumented) taps through the
+editor and the timeline's note lane; so far it ran only under Robolectric in a throwaway copy, not on a phone.
 Timeline rule: no per-frame loops while idle (`withFrameNanos` in a `while(true)`) — they
 burn frames with nothing playing and make every Compose UI test time out
 (`ComposeNotIdleException`); follow-resume uses `snapshotFlow` on the position state.
+
+First-launch intro: `ui/OnboardingScreen.kt` (iOS `OnboardingView`, same `hasSeenIntro` key). Its pages
+list only what Android has — update them when a feature lands. A debug launch with any extra skips it;
+`--ez intro true` shows it.
 
 Not in this version: the timing check, the Learning tab's video/photo/document items, and background playback/MediaSession.
 
 **Cancelling a separation** (overlay button, like iOS, plus a Cancel action on the notification) sets
 `SeparationBus.cancelRequested`; the wrapping `StemSink` in `MazutSeparator` returns `false` on the next
-segment, which stops the native pipeline the same way an encoder failure does — no separate JNI path. The
+segment, which stops the native pipeline the same way an encoder failure does — no separate JNI path. It
+cancels the whole queue; songs already finished stay. The
 partial cache dir is deleted after the encoders are aborted. Measured: stops within one segment (5 s on the
-MT6789). adb: `--ez cancel true` — but a dev switch sent to an **already running** app needs
-`am start --activity-single-top …`; plain `am start` just brings the task to front and drops the extras.
+MT6789). adb: `--ez cancel true` (`MainActivity` is `singleTask`, so a running app should get the
+intent in `onNewIntent`; before that it needed `am start --activity-single-top …`. Not re-checked on a phone).
+
+**Songs from other apps** (Share / Open with) wait in `IncomingSongs` for a confirmation: the activity is
+exported, so without it any app could start a separation. Only `content://` is accepted. `singleTask` is
+needed because sharing would otherwise open a second `MainActivity` in the other app's task, over the same
+process-wide player. Sharing, the queue, cancel-then-add and the queue in the background were checked on
+the MT6789 (2026-12-23).
+Read permission for a shared song dies with the Activity that received it, and passing on one we no longer
+hold throws from `startForegroundService` — `SeparationService.start` then passes on only those we still hold.
+**Android 15+ gives `dataSync` about 6 h a day in the background**: `onTimeout` must stop the service within
+seconds, faster than a segment, so the worker thread lives in the companion object and outlives the service.
+It usually doesn't get to finish: once the service is no longer in the foreground, Android or HyperOS kills
+the process for its ~4.5 GB (3 s and 17 s after, measured), and HyperOS's force-stop also removes its
+notifications. So `onTimeout` itself posts the notification and saves the message (`StoppedNotice`), and
+the next launch shows it. To test with a real timeout: `adb shell device_config put activity_manager
+data_sync_fgs_timeout_duration 12000`, start a separation, leave the app; `device_config delete` it afterwards.
+**Surround sound** goes through `Downmix` (sequential decoder only): keeping the first two channels drops
+the centre, i.e. the lead vocal. iOS reads such files with `AVAssetReader` for the same reason. The mix can
+pass 2.0, so both platforms turn the song down to a peak of 1.0; otherwise the stems are clipped on writing.
 
 ### Tabs: Songs, Playlists, Metronome, Learning
 Same names and order as iOS, but the bar is Android's own Material 3 `NavigationBar` (chosen

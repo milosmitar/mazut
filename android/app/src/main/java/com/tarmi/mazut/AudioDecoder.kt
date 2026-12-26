@@ -116,6 +116,9 @@ object AudioDecoder {
     private const val DECODE_TIMEOUT_NS = 600L * 1_000_000_000L
     private const val TIMEOUT_US = 10_000L
 
+    /** Video je često ceo koncert, a dekodiran zvuk mora da stane u memoriju. Isto na iOS-u. */
+    private const val MAX_VIDEO_US = 15L * 60 * 1_000_000
+
     /**
      * Prvo paralelno (`ParallelDecoder`: 4 dela, 4 kodeka, spojevi provereni —
      * samo wav/flac/opus, vidi `VERIFIED_MIMES`);
@@ -123,6 +126,7 @@ object AudioDecoder {
      * ne poklapa (VBR mp3 traži približno) — staro, sekvencijalno dekodiranje.
      */
     fun decode(context: Context, source: AudioSource): DecodedAudio {
+        checkVideo(context, source)
         val t0 = System.nanoTime()
         val par = try {
             ParallelDecoder.decode(context, source)
@@ -139,6 +143,33 @@ object AudioDecoder {
         android.util.Log.i(ParallelDecoder.TAG, "profil: ${source.label} sekvencijalno, " +
             "${(System.nanoTime() - t0) / 1_000_000} ms, ${"%.1f".format(seq.seconds)} s zvuka")
         return seq
+    }
+
+    /** Video bez zvuka ili predug odbija se odmah, sa porukom koju korisnik razume. */
+    private fun checkVideo(context: Context, source: AudioSource) {
+        val ex = MediaExtractor()
+        try {
+            source.bind(context, ex)
+            val formats = (0 until ex.trackCount).map { ex.getTrackFormat(it) }
+            fun has(prefix: String) =
+                formats.any { it.getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true }
+            // Slika albuma u mp3/m4a se na nekim uređajima javi kao „video" trag
+            // (mjpeg/png), pa je merilo pravi video kodek.
+            val isVideo = formats.any {
+                val mime = it.getString(MediaFormat.KEY_MIME).orEmpty()
+                mime.startsWith("video/") && !mime.contains("jpeg") && !mime.contains("png")
+            }
+            if (!isVideo) return
+            require(has("audio/")) { "This video has no sound." }
+            val longest = formats.maxOf {
+                if (it.containsKey(MediaFormat.KEY_DURATION)) it.getLong(MediaFormat.KEY_DURATION) else 0L
+            }
+            require(longest <= MAX_VIDEO_US) {
+                "This video is longer than ${MAX_VIDEO_US / 60_000_000} minutes. Trim it to the song first."
+            }
+        } finally {
+            ex.release()
+        }
     }
 
     /** Jedan kodek od početka do kraja — merilo i rezerva za `ParallelDecoder`. */
@@ -162,6 +193,7 @@ object AudioDecoder {
             var rate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var encoding = AudioFormat.ENCODING_PCM_16BIT
+            var downmix = if (channels > 2) Downmix(channels) else null
 
             // Trajanje služi samo za procenu kapaciteta; baferi ionako rastu.
             val durationUs =
@@ -221,7 +253,7 @@ object AudioDecoder {
                             buf.order(ByteOrder.LITTLE_ENDIAN)
                             buf.position(info.offset)
                             buf.limit(info.offset + info.size)
-                            append(buf, encoding, channels, left, right)
+                            append(buf, encoding, channels, downmix, left, right)
                         }
                         codec.releaseOutputBuffer(idx, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -237,6 +269,11 @@ object AudioDecoder {
                             if (out.containsKey(MediaFormat.KEY_PCM_ENCODING))
                                 out.getInteger(MediaFormat.KEY_PCM_ENCODING)
                             else AudioFormat.ENCODING_PCM_16BIT
+                        downmix = if (channels > 2) Downmix(
+                            channels,
+                            if (out.containsKey(MediaFormat.KEY_CHANNEL_MASK))
+                                out.getInteger(MediaFormat.KEY_CHANNEL_MASK) else 0,
+                        ) else null
                     }
                 }
             } finally {
@@ -250,6 +287,11 @@ object AudioDecoder {
 
             val frames = minOf(left.size, right.size)
             require(frames > 0) { "decoding produced no samples" }
+            // Zbir više kanala prelazi 1.0; stiša se cela pesma, i to samo koliko treba.
+            if (downmix != null) {
+                val peak = maxOf(left.peak(), right.peak())
+                if (peak > 1f) { left.scale(1f / peak); right.scale(1f / peak) }
+            }
             return DecodedAudio(left.finish(frames), right.finish(frames), frames, rate)
         } finally {
             extractor.release()
@@ -260,6 +302,7 @@ object AudioDecoder {
         buf: ByteBuffer,
         encoding: Int,
         channels: Int,
+        downmix: Downmix?,
         left: GrowingChannel,
         right: GrowingChannel,
     ) {
@@ -271,6 +314,10 @@ object AudioDecoder {
                 right.ensure(frames)
                 for (f in 0 until frames) {
                     val base = f * channels
+                    if (downmix != null) {
+                        mix(downmix, left, right) { src.get(base + it) }
+                        continue
+                    }
                     val l = src.get(base)
                     val r = if (channels > 1) src.get(base + 1) else l
                     left.put(l)
@@ -285,6 +332,10 @@ object AudioDecoder {
                 right.ensure(frames)
                 for (f in 0 until frames) {
                     val base = f * channels
+                    if (downmix != null) {
+                        mix(downmix, left, right) { src.get(base + it) / 32768.0f }
+                        continue
+                    }
                     val l = src.get(base) / 32768.0f
                     val r = if (channels > 1) src.get(base + 1) / 32768.0f else l
                     left.put(l)
@@ -299,11 +350,21 @@ object AudioDecoder {
         }
     }
 
-    /**
-     * Direktan bafer koji raste. Mono se duplira, a od višekanalnog se uzimaju
-     * prva dva kanala — pravi downmix 5.1 nije rađen jer model radi na stereu
-     * i to je slučaj koji se u praksi ne sreće sa pesmama.
-     */
+    private inline fun mix(
+        d: Downmix, left: GrowingChannel, right: GrowingChannel, sample: (Int) -> Float,
+    ) {
+        var l = 0f
+        var r = 0f
+        for (ch in d.left.indices) {
+            val v = sample(ch)
+            l += v * d.left[ch]
+            r += v * d.right[ch]
+        }
+        left.put(l)
+        right.put(r)
+    }
+
+    /** Direktan bafer koji raste. Mono se duplira, a višekanalni ide kroz `Downmix`. */
     private class GrowingChannel(capacityFrames: Int) {
         private var bytes = direct(capacityFrames)
         private var floats = bytes.asFloatBuffer()
@@ -324,6 +385,16 @@ object AudioDecoder {
         fun put(v: Float) {
             floats.put(size, v)
             size++
+        }
+
+        fun peak(): Float {
+            var p = 0f
+            for (i in 0 until size) p = maxOf(p, kotlin.math.abs(floats.get(i)))
+            return p
+        }
+
+        fun scale(gain: Float) {
+            for (i in 0 until size) floats.put(i, floats.get(i) * gain)
         }
 
         /** Vraća bafer skraćen na `frames` semplova, spreman za native stranu. */

@@ -41,6 +41,7 @@ import com.tarmi.mazut.ui.MazutRed
 import com.tarmi.mazut.ui.MazutSecondary
 import com.tarmi.mazut.ui.MazutTheme
 import com.tarmi.mazut.ui.MetronomeScreen
+import com.tarmi.mazut.ui.OnboardingScreen
 import com.tarmi.mazut.ui.PlayerScreen
 import com.tarmi.mazut.ui.PlaylistsScreen
 import com.tarmi.mazut.ui.TabBackground
@@ -82,10 +83,16 @@ class MainActivity : ComponentActivity() {
     private val startSong = mutableStateOf<String?>(null)
     /** `--ez notesstart true`: „Find the Note“ odmah počne rundu (Start se ne može dodirnuti). */
     private val notesAutoStart = mutableStateOf(false)
+    /** Uvod pri prvom pokretanju. `--ez intro true|false` ga otvara/preskače sa adb-a. */
+    private val showIntro = mutableStateOf(false)
     private val prefs by lazy { getSharedPreferences("mazut", Context.MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Samo kad ništa ne radi: živa radna nit će sama javiti kako se završilo.
+        if (SeparationBus.state is SeparationBus.State.Idle) StoppedNotice.read(this)?.let {
+            SeparationBus.publish(SeparationBus.State.Finished(0, listOf(it)))
+        }
         requestNotificationsIfNeeded()
         val dev = devIntent(intent)
         autoPlay = dev?.getBooleanExtra("play", false) == true
@@ -94,13 +101,23 @@ class MainActivity : ComponentActivity() {
         if (dev?.getBooleanExtra("retempo", false) == true) PracticeSession.forceTempoOnce = true
         readDevSwitches(dev)
 
+        // Pokretanje sa razvojnim prekidačem ne sme da završi iza uvoda.
+        if (dev?.extras?.isEmpty != false && !prefs.getBoolean(SEEN_INTRO_KEY, false)) showIntro.value = true
+
         setContent {
             MazutTheme {
+                if (showIntro.value) {
+                    OnboardingScreen {
+                        prefs.edit().putBoolean(SEEN_INTRO_KEY, true).apply()
+                        showIntro.value = false
+                    }
+                    return@MazutTheme
+                }
                 MazutApp(
                     modelMissing = separator.modelFile().let { !it.isFile || it.length() == 0L },
                     modelMessage = separator.modelMissingMessage(),
                     prefs = prefs,
-                    onSeparate = { uri -> SeparationService.start(this, uri = uri) },
+                    onSeparate = { uris -> SeparationService.start(this, uris = uris) },
                     onDownload = {
                         runCatching {
                             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOAD_URL)))
@@ -121,7 +138,35 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             readCancelSwitch(dev)
             startFromIntent(dev)
+            readShared(intent)
         }
+    }
+
+    /**
+     * „Open in Mazut": pesme ili video iz druge aplikacije (Share ili Open with).
+     * Ne počinje samo — `IncomingSongs` čeka potvrdu na ekranu, jer je ovaj ekran
+     * izvezen: bez pitanja bi bilo koja aplikacija mogla da pokrene višeminutno
+     * razdvajanje. Samo `content://`; `file://` bi mogao da pokaže na naše fajlove.
+     */
+    private fun readShared(intent: Intent?) {
+        intent ?: return
+        // Povratak iz liste nedavnih ponovo donosi stari intent.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        @Suppress("DEPRECATION")
+        val uris: List<Uri?> = when (intent.action) {
+            Intent.ACTION_VIEW -> listOf(intent.data)
+            Intent.ACTION_SEND -> listOf(
+                if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            )
+            Intent.ACTION_SEND_MULTIPLE ->
+                (if (Build.VERSION.SDK_INT >= 33)
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)).orEmpty()
+            else -> return
+        }
+        val songs = uris.filterNotNull().filter { it.scheme == "content" }
+        if (songs.isNotEmpty()) IncomingSongs.uris.value += songs
     }
 
     /**
@@ -141,14 +186,14 @@ class MainActivity : ComponentActivity() {
         readDevSwitches(dev)
         readCancelSwitch(dev)
         startFromIntent(dev)
+        readShared(intent)
     }
 
     /**
      * `--ez cancel true` — isto što i dugme „Cancel" (ekran se sa adb-a ne može
      * dodirnuti). Odvojeno od `readDevSwitches`, jer se ono čita i kad se
      * Activity ponovo pravi (rotacija): stari intent bi tada prekinuo neko
-     * kasnije, nepovezano razdvajanje. Aplikaciji koja već radi šalje se sa
-     * `am start --activity-single-top`, inače intent ne stigne do onNewIntent.
+     * kasnije, nepovezano razdvajanje.
      */
     private fun readCancelSwitch(intent: Intent?) {
         if (intent?.getBooleanExtra("cancel", false) == true) SeparationBus.requestCancel()
@@ -174,6 +219,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun readDevSwitches(intent: Intent?) {
         intent ?: return
+        if (intent.hasExtra("intro")) showIntro.value = intent.getBooleanExtra("intro", false)
         when (intent.getStringExtra("tab")) {
             "songs" -> startTab.value = TAB_SONGS
             "playlists" -> startTab.value = TAB_PLAYLISTS
@@ -188,6 +234,8 @@ class MainActivity : ComponentActivity() {
         // Akordi: `--es chordsheet wheel|edit` otvara prozor (dugme/dugi pritisak
         // se ne mogu dodirnuti), `--ez chordtest true` proverava ispravku i povratak.
         intent.getStringExtra("chordsheet")?.let { ChordSession.devSheet = it }
+        // Beleške otvorene pesme: `--es songnotes list|edit` otvara prozor.
+        intent.getStringExtra("songnotes")?.let { NoteSession.devSheet = it }
         if (intent.getBooleanExtra("chordtest", false)) ChordSession.devTest = true
         if (intent.getBooleanExtra("rechord", false)) ChordSession.forceOnce = true
         if (intent.hasExtra("notesstart")) notesAutoStart.value = intent.getBooleanExtra("notesstart", false)
@@ -233,6 +281,8 @@ class MainActivity : ComponentActivity() {
         if (isFinishing) {
             PlayerHolder.release()
             Metronome.stop()
+            // Dozvola za čitanje podeljenih pesama nestaje sa ovim ekranom.
+            IncomingSongs.uris.value = emptyList()
         }
     }
 
@@ -248,7 +298,14 @@ class MainActivity : ComponentActivity() {
     private companion object {
         /** Isti izvor pesama kao na iOS-u (`ContentView.downloadURL`). */
         const val DOWNLOAD_URL = "https://st-tancpol.ru/music"
+        /** Isti ključ kao iOS `@AppStorage("hasSeenIntro")`. */
+        const val SEEN_INTRO_KEY = "hasSeenIntro"
     }
+}
+
+/** Pesme podeljene iz druge aplikacije koje čekaju potvrdu; preživljava rotaciju. */
+private object IncomingSongs {
+    val uris = mutableStateOf<List<Uri>>(emptyList())
 }
 
 @Composable
@@ -256,7 +313,7 @@ private fun MazutApp(
     modelMissing: Boolean,
     modelMessage: String,
     prefs: SharedPreferences,
-    onSeparate: (Uri) -> Unit,
+    onSeparate: (List<Uri>) -> Unit,
     onDownload: () -> Unit,
     playerFor: (List<File>) -> StemPlayer?,
     autoPlay: Boolean,
@@ -288,7 +345,13 @@ private fun MazutApp(
     var reload by remember { mutableStateOf(0) }
     // Čitanje liste dira disk (veličina foldera, trajanje iz stema), pa ne ide
     // na glavnu nit.
-    LaunchedEffect(reload) { songs = withContext(Dispatchers.IO) { SongLibrary.all(context) } }
+    LaunchedEffect(reload) {
+        songs = withContext(Dispatchers.IO) { SongLibrary.all(context) }
+    }
+    // Odvojeno od liste: kopira ~35 MB, a biblioteka za to vreme ne sme da izgleda prazno.
+    LaunchedEffect(Unit) {
+        if (withContext(Dispatchers.IO) { DemoSongs.installIfNeeded(context) }) reload++
+    }
     val sorted = remember(songs, sort) { SongLibrary.sorted(songs, sort) }
 
     var playlists by remember { mutableStateOf(PlaylistStore.load(context)) }
@@ -316,6 +379,8 @@ private fun MazutApp(
     var queue by remember { mutableStateOf<List<CachedSong>>(emptyList()) }
     var autoAdvance by remember { mutableStateOf(false) }
     var playbackDelay by remember { mutableStateOf(0) }
+    // Menja se kad krene razdvajanje: prekida pauzu pred sledeću pesmu plejliste.
+    var advanceCancels by remember { mutableStateOf(0) }
 
     /** Petlja pesme se uvek vraća isključena — vidi `PracticeSession.restore`. */
     fun openSong(
@@ -339,6 +404,7 @@ private fun MazutApp(
         player = p
         PracticeSession.restore(context, p, song.stems)
         ChordSession.open(song.stems)
+        NoteSession.open(song.stems)
         if (play) p.play()
     }
 
@@ -347,6 +413,7 @@ private fun MazutApp(
         player?.pause()
         PracticeSession.close()
         ChordSession.close()
+        NoteSession.close()
         PlayerHolder.release()
         player = null
         open = null
@@ -374,6 +441,12 @@ private fun MazutApp(
                 if (practiceTest) player?.let { runPracticeTest(it) }
             }
             is SeparationBus.State.Failed -> failure = s.message
+            is SeparationBus.State.Finished -> {
+                if (s.failures.isNotEmpty()) failure = s.failures.joinToString("\n")
+                reload++
+                StoppedNotice.save(context, null)
+                SeparationBus.acknowledge()
+            }
             else -> {}
         }
     }
@@ -425,8 +498,8 @@ private fun MazutApp(
         }
     }
 
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(onSeparate)
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) onSeparate(uris)
     }
 
     val index = queue.indexOfFirst { it.id == open?.id }
@@ -467,7 +540,7 @@ private fun MazutApp(
                         },
                         modelMissing = modelMissing,
                         modelMessage = modelMessage,
-                        onPick = { pick.launch(arrayOf("audio/*")) },
+                        onPick = { pick.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
                         onDownload = onDownload,
                         onOpen = {
                             playbackDelay = 0
@@ -545,7 +618,7 @@ private fun MazutApp(
             // Kraj pesme — iOS `playNext`: ponavljanje vrti istu; mešanje
             // uzme slučajnu drugu iz reda; plejlista pređe na sledeću (posle
             // svoje pauze); pesma otvorena iz biblioteke staje.
-            LaunchedEffect(p, repeatOne, shuffle, autoAdvance, index, queue, playbackDelay) {
+            LaunchedEffect(p, repeatOne, shuffle, autoAdvance, index, queue, playbackDelay, advanceCancels) {
                 var last = p.finishedTick
                 while (true) {
                     delay(200)
@@ -599,6 +672,19 @@ private fun MazutApp(
         }
     }
 
+    IncomingSongs.uris.value.takeIf { it.isNotEmpty() }?.let { uris ->
+        IncomingDialog(
+            uris = uris,
+            onConfirm = {
+                IncomingSongs.uris.value = emptyList()
+                player?.pause()
+                advanceCancels++
+                onSeparate(uris)
+            },
+            onDismiss = { IncomingSongs.uris.value = emptyList() },
+        )
+    }
+
     failure?.let { message ->
         AlertDialog(
             onDismissRequest = { failure = null },
@@ -608,6 +694,31 @@ private fun MazutApp(
         )
     }
 }
+
+@Composable
+private fun IncomingDialog(uris: List<Uri>, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    // Ime je upit nad tuđim provajderom, pa ne ide na glavnu nit.
+    val names by produceState(emptyList<String>(), uris) {
+        value = withContext(Dispatchers.IO) {
+            uris.take(SHOWN_NAMES).map { AudioSource.FromUri(it).displayName(context) }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (uris.size == 1) "Separate this song?" else "Separate ${uris.size} songs?") },
+        text = {
+            Text(
+                (names + listOfNotNull("…".takeIf { uris.size > SHOWN_NAMES })).joinToString("\n") +
+                    "\n\nIt takes a few minutes per song."
+            )
+        },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Separate") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private const val SHOWN_NAMES = 5
 
 private const val TAB_SONGS = 0
 private const val TAB_PLAYLISTS = 1
@@ -650,6 +761,10 @@ private fun SeparationOverlay(s: SeparationBus.State.Working) {
                 Modifier.padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                if (s.total > 1) {
+                    Text("Song ${s.index} of ${s.total}", fontSize = 13.sp, color = MazutSecondary)
+                    Spacer(Modifier.height(12.dp))
+                }
                 if (s.fraction > 0) {
                     LinearProgressIndicator(
                         progress = { s.fraction.toFloat() },
@@ -693,7 +808,7 @@ private fun SeparationOverlay(s: SeparationBus.State.Working) {
                     ),
                 ) {
                     Text(
-                        if (cancelling) "Cancelling…" else "Cancel",
+                        if (cancelling) "Cancelling…" else if (s.total > 1) "Cancel all" else "Cancel",
                         fontSize = 14.sp, fontWeight = FontWeight.Bold,
                     )
                 }

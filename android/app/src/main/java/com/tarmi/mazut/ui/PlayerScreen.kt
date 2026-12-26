@@ -50,7 +50,10 @@ import com.tarmi.mazut.PracticeSession
 import com.tarmi.mazut.R
 import com.tarmi.mazut.ChordSession
 import com.tarmi.mazut.ChordTrack
+import com.tarmi.mazut.NoteSession
+import com.tarmi.mazut.SongNote
 import com.tarmi.mazut.StemPlayer
+import com.tarmi.mazut.TabInstrument
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -154,6 +157,26 @@ fun PlayerScreen(
         ChordSession.devSheet = null
     }
 
+    // Beleške: prozor sa listom, ili odmah jedna (dodir na traku u liniji vremena).
+    var showNotes by remember(player) { mutableStateOf(false) }
+    var openNote by remember(player) { mutableStateOf<SongNote?>(null) }
+    // Deo beleške postaje petlja koja se vrti; beleška za celu pesmu ne dira ništa.
+    val goToNote: (SongNote) -> Unit = { note ->
+        val from = note.start
+        val to = note.end
+        if (from != null) {
+            if (to != null && player.setLoopRegion(from, to, enabled = false)) player.jumpToLoopStart()
+            else player.seekOutOfLoop(from)
+        }
+    }
+    // adb `--es songnotes list|edit` (dodir se sa adb-a ne može).
+    LaunchedEffect(NoteSession.devSheet) {
+        val which = NoteSession.devSheet ?: return@LaunchedEffect
+        openNote = if (which == "edit") NoteSession.notes.firstOrNull() ?: SongNote(instrument = TabInstrument.GUITAR) else null
+        showNotes = true
+        NoteSession.devSheet = null
+    }
+
     Column(Modifier.fillMaxSize().background(MazutBackground).safeDrawingPadding()) {
         // Zaglavlje: strelica natrag i naslov pesme (iOS inline navigation bar).
         Box(Modifier.fillMaxWidth().height(44.dp)) {
@@ -169,6 +192,15 @@ fun PlayerScreen(
                 maxLines = 1,
                 modifier = Modifier.align(Alignment.Center).padding(horizontal = 56.dp),
             )
+            IconButton(
+                onClick = { openNote = null; showNotes = true },
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_pencil), contentDescription = "Notes",
+                    tint = MazutRed, modifier = Modifier.size(22.dp),
+                )
+            }
         }
 
         Column(Modifier.padding(horizontal = 16.dp)) {
@@ -187,6 +219,8 @@ fun PlayerScreen(
                 chords = chords,
                 onEditChord = edit,
                 onShowWheel = { showWheel = true },
+                notes = NoteSession.notes,
+                onOpenNote = { goToNote(it); openNote = it; showNotes = true },
             )
             Spacer(Modifier.height(6.dp))
             Row(
@@ -238,6 +272,19 @@ fun PlayerScreen(
                 onTogglePlay = { player.toggle(); playing = player.isPlaying },
                 onEdit = edit,
                 onDismiss = { showWheel = false },
+            )
+        }
+        if (showNotes) {
+            val a = player.loopStart
+            val b = player.loopEnd
+            NotesSheet(
+                initial = openNote,
+                loop = if (player.hasLoopRegion && a != null && b != null) a to b else null,
+                position = { player.positionSeconds },
+                playing = playing,
+                onTogglePlay = { player.toggle(); playing = player.isPlaying },
+                onGoTo = goToNote,
+                onDismiss = { showNotes = false },
             )
         }
         val target = editing
@@ -340,8 +387,29 @@ private fun LoopBar(player: StemPlayer, position: () -> Double, onHint: (String)
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        // Nazad na A (i petlja uključena, ako je B postavljeno). Uvek u
+        // rasporedu, samo nevidljivo bez A — kao dugme za brisanje.
+        Box(
+            Modifier
+                .size(34.dp)
+                .alpha(if (a == null) 0f else 1f)
+                .clip(CircleShape)
+                .background(MazutRed)
+                .then(
+                    if (a == null) Modifier   // bez A: ni dodir ni čitač ekrana
+                    else Modifier
+                        .clickable(role = Role.Button) { player.jumpToLoopStart() }
+                        .semantics { contentDescription = "Back to A" }
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_back_to_a), contentDescription = null,
+                tint = Color.White, modifier = Modifier.size(14.dp),
+            )
+        }
         LoopPoint(
             name = "A", time = a, enabled = true,
             onSet = { player.setLoopStart(position()) },
@@ -419,14 +487,29 @@ private fun LoopPoint(
                 .clickable(enabled = enabled, onClick = onSet),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
+            FittedText(
                 time?.let { "$name ${preciseClock(it)}" } ?: "Set $name",
-                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg,
-                fontFamily = if (time != null) FontFamily.Monospace else null,
-                maxLines = 1,
+                // Cifre iste širine (da vreme ne poigrava dok se pomera), ali ne
+                // ceo monospace: on je širi za petinu i nije stajao u red.
+                TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, fontFeatureSettings = "tnum"),
             )
         }
         NudgeButton(R.drawable.ic_plus, "Move $name later", enabled && time != null) { onNudge(0.1) }
+    }
+}
+
+/**
+ * Jedan red teksta koji se smanji koliko treba da stane (iOS
+ * `minimumScaleFactor`): na uskom telefonu ili sa krupnim sistemskim slovima bi
+ * se inače odsekle desetinke, a baš njih menjaju −/+.
+ */
+@Composable
+private fun FittedText(text: String, style: TextStyle) {
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(contentAlignment = Alignment.Center) {
+        val needed = measurer.measure(text, style, softWrap = false, maxLines = 1).size.width
+        val scale = if (needed > constraints.maxWidth) constraints.maxWidth / (needed + 1f) else 1f
+        Text(text, style = style.copy(fontSize = style.fontSize * scale), maxLines = 1, softWrap = false)
     }
 }
 
@@ -434,7 +517,7 @@ private fun LoopPoint(
 private fun NudgeButton(icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
-            .width(30.dp)
+            .width(28.dp)
             .fillMaxHeight()
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -589,7 +672,7 @@ private fun MetronomeBar(player: StemPlayer) {
 }
 
 /** m:ss.s — za granice petlje, gde su desetinke bitne. */
-private fun preciseClock(t: Double): String {
+internal fun preciseClock(t: Double): String {
     val tenths = (t.coerceAtLeast(0.0) * 10).roundToInt()
     return "%d:%02d.%d".format(tenths / 600, (tenths / 10) % 60, tenths % 10)
 }
@@ -749,6 +832,8 @@ private fun SkipButton(seconds: Double, onSkip: (Double) -> Unit) {
  *   pritisak (0.5 s, bez pomeranja) → ispravka; prevlačenje kao po talasnoj
  *   formi, samo što se glava tu ne hvata (da dugi pritisak radi i na akordu
  *   koji svira). Ime se piše samo gde kućica ima mesta.
+ * - **beleške** (traka ispod akorda, samo kad ih pesma ima): dodir → `onOpenNote`;
+ *   van beleške kao talasna forma.
  * - **dugme kruga kvinti** (dole desno, kad ima akorda) → `onShowWheel`.
  * - Početni zum: kad stignu akordi pesme, prikaz se zumira tako da prosečan
  *   akord bude širok `CHORD_LABEL_WIDTH` (ime stane). Dok korisnik sam ne
@@ -782,6 +867,8 @@ internal fun SongTimeline(
     chords: ChordTrack? = null,
     onEditChord: (ChordTrack.Segment) -> Unit = {},
     onShowWheel: () -> Unit = {},
+    notes: List<SongNote> = emptyList(),
+    onOpenNote: (SongNote) -> Unit = {},
 ) {
     // Imena akorda se mere na svaki frejm dok svira; 8 (podrazumevano) je
     // manje od broja vidljivih kućica, pa bi se merilo iznova.
@@ -804,6 +891,11 @@ internal fun SongTimeline(
     val density = androidx.compose.ui.platform.LocalDensity.current
     val curChords by rememberUpdatedState(chords)
     val editChord by rememberUpdatedState(onEditChord)
+    // Beleška za celu pesmu nema mesto na liniji.
+    val placed = remember(notes) { notes.filter { it.start != null } }
+    val curNotes by rememberUpdatedState(placed)
+    val openNote by rememberUpdatedState(onOpenNote)
+    val noteHeight = if (placed.isEmpty()) 0.dp else NOTE_HEIGHT
 
     // Pokret traje preko više rekompozicija; ključ `pointerInput` je samo
     // trajanje, a trenutne granice i radnje se čitaju kroz ove reference.
@@ -859,7 +951,7 @@ internal fun SongTimeline(
     val chordIndex by remember(chords) { derivedStateOf { chords?.indexAt(pos()) } }
 
     Box(
-        Modifier.fillMaxWidth().height(RULER_HEIGHT + CHORD_HEIGHT + WAVE_HEIGHT)
+        Modifier.fillMaxWidth().height(RULER_HEIGHT + CHORD_HEIGHT + noteHeight + WAVE_HEIGHT)
             .onSizeChanged { widthPx = it.width },
     ) {
     Canvas(
@@ -894,8 +986,12 @@ internal fun SongTimeline(
                     val x0 = down.position.x
                     val inRuler = down.position.y < RULER_HEIGHT.toPx()
                     val inChords = !inRuler && down.position.y < (RULER_HEIGHT + CHORD_HEIGHT).toPx()
-                    // U traci akorda se glava ne hvata (dugi pritisak na akord koji svira).
-                    val onPlayhead = !inChords && abs(x0 - xAt(pos())) < grab
+                    val notesTop = (RULER_HEIGHT + CHORD_HEIGHT).toPx()
+                    val inNotes = curNotes.isNotEmpty() && down.position.y >= notesTop &&
+                        down.position.y < notesTop + NOTE_HEIGHT.toPx()
+                    // U traci akorda se glava ne hvata (dugi pritisak na akord koji svira);
+                    // ni u traci beleški (dodir na belešku koja svira).
+                    val onPlayhead = !inChords && !inNotes && abs(x0 - xAt(pos())) < grab
 
                     // Šta prevlačenje po lenjiru radi — iOS `beginRulerDrag`.
                     val a = curA
@@ -1011,6 +1107,16 @@ internal fun SongTimeline(
                                     (c.chords[i].root != null || c.chords[i].edited == true)
                                 ) { seek(c.chords[i].start); follow = true }
                             }
+                            inNotes && !moved -> {
+                                // Beleške mogu da se preklope: uža pobeđuje, da se kratka
+                                // unutar duge može otvoriti.
+                                val hit = curNotes
+                                    .map { it to noteSpan(it, NOTE_MIN_WIDTH.toPx(), ::xAt) }
+                                    .filter { x0 in it.second }
+                                    .minByOrNull { it.second.endInclusive - it.second.start }
+                                if (hit != null) openNote(hit.first) else seek(timeAt(x0))
+                                follow = true
+                            }
                             !inRuler -> { seek(timeAt(lastX)); follow = true }  // dodir ili kraj prevlačenja
                             !moved && kind == RulerDrag.PENDING_MOVE -> toggleLoop()
                             !moved -> {}                             // dodir po praznom lenjiru
@@ -1036,7 +1142,8 @@ internal fun SongTimeline(
         val start = viewStart(now)
         val rulerH = RULER_HEIGHT.toPx()
         val chordH = CHORD_HEIGHT.toPx()
-        val waveTop = rulerH + chordH
+        val noteH = noteHeight.toPx()
+        val waveTop = rulerH + chordH + noteH
         val waveH = WAVE_HEIGHT.toPx()
         val pxPerSec = size.width / vSpan.toFloat()
         fun xOf(t: Double) = ((t - start) * pxPerSec).toFloat()
@@ -1107,6 +1214,30 @@ internal fun SongTimeline(
                 if (label.size.width + 6.dp.toPx() <= w) {
                     drawText(label, topLeft = Offset(x0 + 3.dp.toPx(), top + (h - label.size.height) / 2))
                 }
+            }
+        }
+
+        // --- beleške ---
+        for (note in placed) {
+            val s = noteSpan(note, NOTE_MIN_WIDTH.toPx(), ::xOf)
+            if (s.endInclusive <= 0f || s.start >= size.width) continue
+            val x0 = maxOf(0f, s.start) + 0.5f
+            val w = minOf(size.width, s.endInclusive) - x0 - 0.5f
+            if (w <= 1f) continue
+            val top = rulerH + chordH + 1.dp.toPx()
+            val h = noteH - 4.dp.toPx()
+            val corner = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx())
+            drawRoundRect(NoteYellow.copy(alpha = 0.18f), Offset(x0, top), Size(w, h), corner)
+            drawRoundRect(NoteYellow.copy(alpha = 0.55f), Offset(x0, top), Size(w, h), corner,
+                style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+            val room = (w - 8.dp.toPx()).toInt()
+            if (room > 0) {
+                val label = measurer.measure(
+                    note.title, chordStyle.copy(color = NoteYellow), maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    constraints = androidx.compose.ui.unit.Constraints(maxWidth = room),
+                )
+                drawText(label, topLeft = Offset(x0 + 4.dp.toPx(), top + (h - label.size.height) / 2))
             }
         }
 
@@ -1182,7 +1313,7 @@ internal fun SongTimeline(
         if (span != null) {
             Box(
                 Modifier
-                    .padding(start = 4.dp, top = RULER_HEIGHT + CHORD_HEIGHT + 4.dp)
+                    .padding(start = 4.dp, top = RULER_HEIGHT + CHORD_HEIGHT + noteHeight + 4.dp)
                     .size(26.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.55f))
@@ -1231,7 +1362,18 @@ private enum class RulerDrag { PENDING_CREATE, PENDING_MOVE, RESIZE_START, RESIZ
 
 private val RULER_HEIGHT = 24.dp
 private val CHORD_HEIGHT = 22.dp
+private val NOTE_HEIGHT = 20.dp
+/** Najmanja širina beleške (ona vezana za tačku nema svoju) — i meta za dodir. */
+private val NOTE_MIN_WIDTH = 28.dp
 private val WAVE_HEIGHT = 72.dp
+private val NoteYellow = Color(0xFFFFD60A)
+
+/** Kućica beleške u traci: od početka do kraja dela, bar `minWidth` široka. */
+private fun noteSpan(note: SongNote, minWidth: Float, x: (Double) -> Float): ClosedFloatingPointRange<Float> {
+    val from = note.start ?: 0.0
+    val x0 = x(from)
+    return x0..maxOf(x(note.end ?: from), x0 + minWidth)
+}
 
 /**
  * Jedan stem: ime u boji svog kanala, prigušivanje, solo i fejder — iOS

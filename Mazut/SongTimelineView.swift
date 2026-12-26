@@ -21,6 +21,8 @@
 //    (ChordEditSheet). Drags scrub at 1× and pan when zoomed (the playhead isn't
 //    grabbed here, so a long-press on the playing chord works); a chord's name is
 //    shown only where its box is wide enough. Corrected chords are underlined.
+//  - Note lane (only when the song has notes, SongNote): tap a note → loop its
+//    part and open it; elsewhere it behaves like the waveform.
 //  - Circle button (bottom right, once there are chords) → ChordWheelSheet.
 //  - Pinch anywhere → zoom (anchored under the fingers), from the whole song
 //    down to `minSpan` seconds. When zoomed, the view scrolls under a playhead
@@ -54,10 +56,22 @@ struct SongTimelineView: View {
                    _ everywhere: Bool) -> Void
     /// Back to the detected chord in `segment`'s time range.
     let resetChord: (_ songID: String, _ segment: ChordTrack.Segment) -> Void
+    /// The user's notes that have a place in the song (empty → no lane).
+    let notes: [SongNote]
+    let openNote: (SongNote) -> Void
+    /// The circle of fifths. The player's state, not this view's: it and the notes
+    /// both leave the player usable behind them, and only one sheet can be up.
+    @Binding var showWheel: Bool
+    /// Runs the action that opens a sheet, once any other sheet is out of the way.
+    let presentSheet: (_ open: @escaping () -> Void) -> Void
+    let sheetDismissed: () -> Void
 
     private let rulerHeight: CGFloat = 24
     private let chordHeight: CGFloat = 22
     private let waveHeight: CGFloat = 72
+    private var noteHeight: CGFloat { notes.isEmpty ? 0 : 20 }
+    /// Width of a note tied to a point, not a stretch (also the least a tap needs).
+    private let noteMinWidth: CGFloat = 28
     /// Shortest visible span at maximum zoom (seconds).
     private let minSpan: TimeInterval = 4
     /// Touch slop for grabbing a region edge or the playhead (points).
@@ -89,7 +103,6 @@ struct SongTimelineView: View {
     /// Fires the long-press on the chord lane unless the finger moves or lifts.
     @State private var holdTask: Task<Void, Never>?
 
-    @State private var showWheel = false
     @State private var editing: EditTarget?
 
     struct EditTarget: Identifiable {
@@ -132,7 +145,16 @@ struct SongTimelineView: View {
                                              onHold: { x in editChord(at: x, width: width) }))
                         .modifier(ChordLaneAccessibility(track: chords, now: now,
                                                          edit: { editChord(at: now) },
-                                                         showWheel: { showWheel = true }))
+                                                         showWheel: openWheel))
+                    if !notes.isEmpty {
+                        noteLane(width: width, start: start)
+                            .frame(height: noteHeight)
+                            .contentShape(Rectangle())
+                            .gesture(waveGesture(width: width, grabsPlayhead: false,
+                                                 onTap: { x in tapNoteLane(at: x, width: width) }))
+                            // The Notes button lists the same notes.
+                            .accessibilityHidden(true)
+                    }
                     waveform(width: width, now: now, start: start)
                         .frame(height: waveHeight)
                         .contentShape(Rectangle())
@@ -170,9 +192,9 @@ struct SongTimelineView: View {
             .onChange(of: width) { _, w in applyDefaultZoom(width: w) }
             .onAppear { applyDefaultZoom(width: width) }
         }
-        .frame(height: rulerHeight + chordHeight + waveHeight)
+        .frame(height: rulerHeight + chordHeight + noteHeight + waveHeight)
         .clipped()
-        .sheet(isPresented: $showWheel) {
+        .sheet(isPresented: $showWheel, onDismiss: sheetDismissed) {
             if let chords {
                 ChordWheelSheet(engine: engine, track: chords, songID: songID,
                                 setChord: setChord, resetChord: resetChord)
@@ -372,6 +394,42 @@ struct SongTimelineView: View {
         }
     }
 
+    /// A note's box in the lane; a point or a very short stretch gets `noteMinWidth`.
+    private func noteSpan(_ note: SongNote, width: CGFloat, start: TimeInterval) -> ClosedRange<CGFloat> {
+        let noteStart = note.start ?? 0
+        let x0 = x(for: noteStart, width: width, from: start)
+        let x1 = x(for: note.end ?? noteStart, width: width, from: start)
+        return x0...max(x1, x0 + noteMinWidth)
+    }
+
+    private func noteLane(width: CGFloat, start: TimeInterval) -> some View {
+        Canvas { ctx, size in
+            for note in notes {
+                let span = noteSpan(note, width: width, start: start)
+                guard span.upperBound > 0, span.lowerBound < size.width else { continue }
+                let x0 = max(0, span.lowerBound), x1 = min(size.width, span.upperBound)
+                let rect = CGRect(x: x0 + 0.5, y: 1, width: max(0, x1 - x0 - 1), height: size.height - 4)
+                let box = Path(roundedRect: rect, cornerRadius: 3)
+                ctx.fill(box, with: .color(Color.yellow.opacity(0.18)))
+                ctx.stroke(box, with: .color(Color.yellow.opacity(0.55)), lineWidth: 1)
+                var clipped = ctx
+                clipped.clip(to: box)
+                clipped.draw(Text("\(Image(systemName: "pencil")) \(note.title)")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.yellow),
+                             at: CGPoint(x: rect.minX + 4, y: rect.midY), anchor: .leading)
+            }
+        }
+    }
+
+    /// Notes may overlap: the narrowest one under the finger wins, so a short note
+    /// inside a long one can be reached.
+    private func tapNoteLane(at px: CGFloat, width: CGFloat) {
+        let hit = notes.map { ($0, noteSpan($0, width: width, start: visibleStart)) }
+            .filter { $0.1.contains(px) }
+            .min { $0.1.upperBound - $0.1.lowerBound < $1.1.upperBound - $1.1.lowerBound }
+        if let hit { openNote(hit.0) } else { engine.seek(to: time(at: px, width: width)) }
+    }
+
     private func seekToChord(at x: CGFloat, width: CGFloat) {
         guard let chords, let i = chords.index(at: time(at: x, width: width)),
               chords.chords[i].root != nil || chords.chords[i].edited == true else { return }
@@ -387,13 +445,18 @@ struct SongTimelineView: View {
     /// so a chord the detector missed can be set.
     private func editChord(at t: TimeInterval) {
         guard let chords, let songID, let i = chords.index(at: t) else { return }
-        editing = EditTarget(songID: songID, segment: chords.chords[i])
+        let target = EditTarget(songID: songID, segment: chords.chords[i])
+        presentSheet { editing = target }
+    }
+
+    private func openWheel() {
+        presentSheet { showWheel = true }
     }
 
     @ViewBuilder private var wheelButton: some View {
         if hasChords {
             Button {
-                showWheel = true
+                openWheel()
             } label: {
                 Image(systemName: "circle.circle")
                     .font(.system(size: 17, weight: .semibold))
@@ -422,7 +485,7 @@ struct SongTimelineView: View {
                     .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .padding(.top, rulerHeight + chordHeight + 4)
+            .padding(.top, rulerHeight + chordHeight + noteHeight + 4)
             .padding(.leading, 4)
             .accessibilityLabel("Show whole song")
         }

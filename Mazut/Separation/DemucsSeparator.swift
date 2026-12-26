@@ -11,12 +11,30 @@ import Foundation
 import AVFoundation
 import CoreML
 import Accelerate
+import UniformTypeIdentifiers
 import os
 
 @Observable
 nonisolated final class DemucsSeparator {
 
-    enum SeparationError: Error { case modelMissing, audioLoad, modelOutput }
+    enum SeparationError: LocalizedError {
+        case modelMissing, audioLoad, modelOutput, noSound, videoTooLong
+
+        var errorDescription: String? {
+            switch self {
+            case .modelMissing: return "The separation model is missing from the app."
+            case .audioLoad: return "The sound in this file can't be read."
+            case .modelOutput: return "Separation failed. Please try again."
+            case .noSound: return "This video has no sound."
+            case .videoTooLong:
+                return "This video is longer than \(Int(DemucsSeparator.maxVideoSeconds / 60)) minutes. Trim it to the song first."
+            }
+        }
+    }
+
+    /// Videos are often whole concerts, and the decoded sound has to fit in memory
+    /// (~320 MB at this length).
+    static let maxVideoSeconds = 15.0 * 60
 
     /// Unified logging — visible both in the Xcode console and in Console.app/log
     /// stream (unlike `print`, which only goes to stdout under the debugger).
@@ -44,6 +62,7 @@ nonisolated final class DemucsSeparator {
 
     /// Separate a song and return the URLs of the 6 stem .wav files (by StemKind).
     func separate(url: URL) async throws -> [StemKind: URL] {
+        await MainActor.run { self.progress = 0 }   // not the previous song's 100 %
         // Cache hit: the song is already separated → return the existing stems immediately.
         let key = try StemCache.key(for: url)
         if let cached = StemCache.stems(for: key) {
@@ -51,11 +70,12 @@ nonisolated final class DemucsSeparator {
             return cached
         }
 
-        await MainActor.run { self.isRunning = true; self.progress = 0 }
+        await MainActor.run { self.isRunning = true }
         defer { Task { @MainActor in self.isRunning = false } }
 
-        let model = try loadModel()
-        let mix = try loadAudio44kStereo(url)                    // [2][total]
+        let model = ModelBox(try await inForeground { try self.loadModel() })
+        let mix = Self.needsAssetReader(url)                     // [2][total]
+            ? try await loadAssetAudio44kStereo(url) : try loadAudio44kStereo(url)
         let total = mix[0].count
         let TL = DemucsParams.segmentSamples
         let stride = Int(Double(TL) * (1 - overlap))
@@ -74,6 +94,13 @@ nonisolated final class DemucsSeparator {
         // The flush rule below holds for any overlap: segment i+1 starts at positions[i+1],
         // so nothing before that index can still be touched. ---
         let dir = StemCache.directory(for: key)
+        // Cancelled or failed part-way: all six files already exist, so the cache
+        // would take the cut-off stems for a finished song.
+        var finished = false
+        defer { if !finished { StemCache.delete(key: key) } }
+        // The same for a run the system kills (more likely now that it can sit
+        // paused in the background): the marker says the files aren't finished.
+        try StemCache.markUnfinished(key: key)
         let writeFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                      sampleRate: Double(DemucsParams.sampleRate),
                                      channels: 2, interleaved: false)!
@@ -149,7 +176,7 @@ nonisolated final class DemucsSeparator {
         if nChunks > 0 {
             var pending: (spec: MLMultiArray, time: MLMultiArray, idx: Int, pos: Int, len: Int)?
             let t0 = CFAbsoluteTimeGetCurrent()
-            var nextInput = try makeInput(model: model, mix: mix, pos: positions[0], total: total, TL: TL)
+            var nextInput = try makeInput(mix: mix, pos: positions[0], total: total, TL: TL)
             tStftSum += CFAbsoluteTimeGetCurrent() - t0
 
             for i in 0..<nChunks {
@@ -159,7 +186,7 @@ nonisolated final class DemucsSeparator {
                 let curLen = nextInput.len
 
                 // GPU: inference for the current segment (in parallel with the CPU work below).
-                async let inferred = runInference(model, curProvider)
+                async let inferred = inferInForeground(model, curProvider)
 
                 // CPU (overlapped with inference): consume the previous one + prepare the next.
                 if let pend = pending {
@@ -176,7 +203,7 @@ nonisolated final class DemucsSeparator {
                 }
                 if i + 1 < nChunks {
                     let ts = CFAbsoluteTimeGetCurrent()
-                    nextInput = try makeInput(model: model, mix: mix, pos: positions[i + 1], total: total, TL: TL)
+                    nextInput = try makeInput(mix: mix, pos: positions[i + 1], total: total, TL: TL)
                     tStftSum += CFAbsoluteTimeGetCurrent() - ts
                 }
 
@@ -206,9 +233,14 @@ nonisolated final class DemucsSeparator {
         let cpuPer = (tStftSum + tIstftSum + tWriteSum) / Double(n) * 1000
         Self.log.notice("\(String(format: "[Mazut] profile/segment: GPU %.0fms | STFT %.0fms | ISTFT %.0fms | AAC write %.0fms  (CPU total %.0fms vs GPU %.0fms → %@)", tInferSum / Double(n) * 1000, tStftSum / Double(n) * 1000, tIstftSum / Double(n) * 1000, tWriteSum / Double(n) * 1000, cpuPer, tInferSum / Double(n) * 1000, tInferSum / Double(n) * 1000 > cpuPer ? "GPU-bound" : "CPU-bound"), privacy: .public)")
 
+        writers.removeAll()   // closes the files
+        finished = true
         StemCache.saveMeta(key: key, name: url.deletingPathExtension().lastPathComponent)
         await StemCache.saveArtwork(key: key, from: url)   // album art → cover.jpg (if present)
         await StemCache.saveArtistTag(key: key, from: url) // artist tag → meta.json (if present)
+        // Last: a cache hit never adds what is missing, so a song killed before this
+        // point is separated again rather than left without its name or cover.
+        StemCache.markFinished(key: key)
         await MainActor.run { self.progress = 1 }
         return result
     }
@@ -226,7 +258,7 @@ nonisolated final class DemucsSeparator {
 
     /// Prepare the input for one segment: STFT (mag) + mix → MLFeatureProvider.
     /// Also returns the segment's actual length (the last one may be shorter).
-    private func makeInput(model: MLModel, mix: [[Float]], pos: Int, total: Int, TL: Int)
+    private func makeInput(mix: [[Float]], pos: Int, total: Int, TL: Int)
         throws -> (provider: MLFeatureProvider, len: Int) {
         let len = min(TL, total - pos)
         var chunk = [[Float]](repeating: [Float](repeating: 0, count: TL), count: 2)
@@ -243,6 +275,45 @@ nonisolated final class DemucsSeparator {
 
         let provider = try MLDictionaryFeatureProvider(dictionary: ["mag": magArr, "mix": mixArr])
         return (provider, len)
+    }
+
+    /// The loaded model; replaced if the app was in the background while it ran.
+    private final class ModelBox: @unchecked Sendable {
+        var model: MLModel
+        init(_ model: MLModel) { self.model = model }
+    }
+
+    /// Run GPU work (loading the model, a segment) only when we are allowed to: waits
+    /// for the app to be in the foreground, and repeats work during which it left — the
+    /// GPU is cut off mid-way then, so whether it failed or not, the result is dropped.
+    /// `beforeRepeat` runs once the app is back.
+    private func inForeground<T>(_ work: () async throws -> T,
+                                 beforeRepeat: () async throws -> Void = {}) async throws -> T {
+        let gate = ForegroundGate.shared
+        while true {
+            let before = await gate.wait()
+            try Task.checkCancellation()
+            do {
+                let result = try await work()
+                if gate.departures == before { return result }
+            } catch {
+                // The refusal can arrive before the notification that we left.
+                try await Task.sleep(for: .milliseconds(500))
+                if gate.departures == before { throw error }
+            }
+            Self.log.notice("[Mazut] left the foreground during GPU work — repeating it")
+            try await beforeRepeat()
+        }
+    }
+
+    /// `runInference` in the foreground, with a fresh model after an interruption.
+    private func inferInForeground(_ box: ModelBox, _ provider: MLFeatureProvider)
+        async throws -> (MLMultiArray, MLMultiArray, Double) {
+        try await inForeground {
+            try await self.runInference(box.model, provider)
+        } beforeRepeat: {
+            box.model = try await self.inForeground { try self.loadModel() }
+        }
     }
 
     /// Core ML inference (as a separate async task → overlaps with CPU work).
@@ -311,6 +382,78 @@ nonisolated final class DemucsSeparator {
         var w = [Float](repeating: 0, count: length)
         for n in 0..<length { w[n] = 0.5 - 0.5 * cos(2 * Float.pi * Float(n) / Float(length)) + 1e-3 }
         return w
+    }
+
+    private static func isMovie(_ url: URL) -> Bool {
+        UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true
+    }
+
+    /// Videos (`AVAudioFile` doesn't open every container) and surround audio:
+    /// `AVAudioConverter` makes stereo by keeping the first two channels, and the
+    /// lead vocal is usually in the centre one. `AVAssetReader` mixes them all in.
+    private static func needsAssetReader(_ url: URL) -> Bool {
+        if isMovie(url) { return true }
+        guard let file = try? AVAudioFile(forReading: url) else { return false }
+        return file.processingFormat.channelCount > 2
+    }
+
+    /// The sound of a video or surround file as [2][N] Float at 44100 Hz.
+    private func loadAssetAudio44kStereo(_ url: URL) async throws -> [[Float]] {
+        let asset = AVURLAsset(url: url)
+        // The first track: spatial-audio recordings carry the plain stereo mix there.
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw SeparationError.noSound
+        }
+        let seconds = try await asset.load(.duration).seconds
+        guard !Self.isMovie(url) || seconds <= Self.maxVideoSeconds else { throw SeparationError.videoTooLong }
+
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Double(DemucsParams.sampleRate),
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw SeparationError.audioLoad }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? SeparationError.audioLoad }
+
+        var left: [Float] = [], right: [Float] = []
+        let expected = Int(seconds * Double(DemucsParams.sampleRate)) + 4096
+        left.reserveCapacity(expected)
+        right.reserveCapacity(expected)
+        var chunk: [Float] = []
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let bytes = CMBlockBufferGetDataLength(block)
+            let count = bytes / MemoryLayout<Float>.size
+            if chunk.count < count { chunk = [Float](repeating: 0, count: count) }
+            let status = chunk.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes,
+                                           destination: $0.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else { throw SeparationError.audioLoad }
+            for i in stride(from: 0, to: count - 1, by: 2) {
+                left.append(chunk[i])
+                right.append(chunk[i + 1])
+            }
+        }
+        // A read that stops half-way must not pass for a shorter song.
+        guard reader.status == .completed else { throw reader.error ?? SeparationError.audioLoad }
+        guard !left.isEmpty else { throw SeparationError.noSound }
+        // Mixing surround into stereo adds channels up well past 1.0, and the stems are
+        // clamped to ±1 when written. Turn the whole song down, only as far as needed.
+        let peak = max(vDSP.maximumMagnitude(left), vDSP.maximumMagnitude(right))
+        if peak > 1 {
+            left = vDSP.multiply(1 / peak, left)
+            right = vDSP.multiply(1 / peak, right)
+        }
+        return [left, right]
     }
 
     /// Load any audio file and return [2][N] Float at 44100 Hz (stereo).

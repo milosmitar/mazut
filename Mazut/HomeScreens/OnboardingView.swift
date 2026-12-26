@@ -48,7 +48,9 @@ private let introPages: [IntroPage] = [
         subtitle: "Your library of separated songs.",
         features: [
             IntroFeature(systemImage: "wand.and.stars", title: "Separate a song",
-                         detail: "Tap + and choose an audio file. It's split into 6 stems."),
+                         detail: "Tap Add new and choose songs or videos. Each is split into 6 stems."),
+            IntroFeature(systemImage: "square.and.arrow.up", title: "Open in Mazut",
+                         detail: "Send a song here from the share menu of Files, Mail or a chat app."),
             IntroFeature(systemImage: "internaldrive", title: "Separated only once",
                          detail: "Every song is saved, so next time it opens instantly — even if you import it again."),
             IntroFeature(systemImage: "text.badge.plus", title: "Add to playlist",
@@ -109,6 +111,22 @@ private let introPages: [IntroPage] = [
                          detail: "Long-press a chord in the timeline, or tap the chord's name above the circle of fifths, and pick the right one — for that spot or the whole song."),
             IntroFeature(systemImage: "arrow.uturn.backward", title: "Back to detected",
                          detail: "Your corrections are kept with the song and underlined in red; you can always return to the detected chord."),
+        ]
+    ),
+    IntroPage(
+        systemImage: "square.and.pencil",
+        tint: .yellow,
+        title: "Notes",
+        subtitle: "Working a song out by ear? Write down what you found, so you don't forget it.",
+        features: [
+            IntroFeature(systemImage: "hand.tap", title: "Tap the neck",
+                         detail: "Tap the pencil in the player, then the frets in the order you play them. They turn into a guitar or bass tab."),
+            IntroFeature(systemImage: "point.topleft.down.to.point.bottomright.curvepath", title: "Playing signs",
+                         detail: "Slides, hammer-ons, bends, vibrato, palm mute and more — and plain text for everything else."),
+            IntroFeature(systemImage: "arrow.triangle.2.circlepath", title: "For a part or the whole song",
+                         detail: "Set an A–B loop first to tie a note to that part, or write one for the whole song."),
+            IntroFeature(systemImage: "bookmark", title: "Back in one tap",
+                         detail: "Notes for a part show in yellow above the waveform. Tap one to loop that part and see what you wrote."),
         ]
     ),
     IntroPage(

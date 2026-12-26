@@ -212,7 +212,7 @@ final class StemMixerEngine {
 
     // MARK: - Transport
 
-    /// A play() waiting for the session to activate (asynchronous on iOS 27+).
+    /// A play() waiting for the session to activate (on a background queue).
     /// pause/stop bump `playRequest`, which drops it.
     private(set) var isStarting = false
     private var playRequest = 0
@@ -415,6 +415,17 @@ final class StemMixerEngine {
         isLoopEnabled = on && hasLoopRegion
         loopChanged()
         notifyLoopEdited()
+    }
+
+    /// Jump back to A, wherever playback is (before, inside or past the loop).
+    /// With both A and B set, also switches the loop on. One restart: the loop
+    /// is enabled first, so `restart` schedules it right away.
+    func jumpToLoopStart() {
+        guard let a = loopStart else { return }
+        let enabling = hasLoopRegion && !isLoopEnabled
+        if enabling { isLoopEnabled = true }
+        restart(at: frame(max(0, min(a, duration))))
+        if enabling { notifyLoopEdited() }
     }
 
     func clearLoop() {
@@ -830,11 +841,13 @@ final class StemMixerEngine {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
+                Self.transportLog.info("interruption began (playing: \(self.isPlaying), engine running: \(self.engine.isRunning))")
                 AudioSessionHandoff.noteActive(false)   // the system took the session
                 self.pause()
             case .ended:
                 // Resume only if the system says to (e.g. call ended).
                 let opts = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                Self.transportLog.info("interruption ended (shouldResume: \(AVAudioSession.InterruptionOptions(rawValue: opts).contains(.shouldResume)))")
                 if AVAudioSession.InterruptionOptions(rawValue: opts).contains(.shouldResume) {
                     self.play()
                 }
@@ -864,6 +877,16 @@ final class StemMixerEngine {
         ) { [weak self] _ in
             guard let self, !self.isPlaying, !self.isStarting else { return }
             AudioSessionHandoff.noteActive(false)
+        }
+        // Diagnostics only: another app (YouTube…) can change the output format
+        // and stop the engine while we are in the background.
+        NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Self.transportLog.info("engine configuration change (running: \(self.engine.isRunning), playing: \(self.isPlaying))")
         }
         // Media services reset: every session is gone, ours included.
         NotificationCenter.default.addObserver(

@@ -101,6 +101,26 @@ class StemCache(private val context: Context) {
         return dir
     }
 
+    /**
+     * Dodaje već razdvojenu pesmu (demo). `fill` puni folder sa strane, pa se on
+     * premesti odjednom — prekinuto kopiranje se nikad ne vidi kao gotova pesma.
+     */
+    fun install(hash: String, fill: (File) -> Unit) {
+        val staging = File(context.filesDir, "demo-staging")
+        staging.deleteRecursively()
+        check(staging.mkdirs()) { "can't create $staging" }
+        try {
+            fill(staging)
+            File(staging, marker(hash, "m4a").name).createNewFile()
+            val dest = dirFor(hash)
+            dest.deleteRecursively()   // ostaci nedovršenog razdvajanja
+            rootDir()
+            check(staging.renameTo(dest)) { "can't move $staging to $dest" }
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
     fun clear(hash: String) {
         dirFor(hash).deleteRecursively()
     }

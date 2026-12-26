@@ -261,6 +261,16 @@ class StemPlayer(private val onState: () -> Unit) {
     }
 
     /**
+     * Traženje koje sme da izađe iz petlje: cilj iza B je isključuje (iOS `seek`
+     * sa `exitsLoop`). Bez toga bi nit plejera takav cilj vratila na A.
+     */
+    fun seekOutOfLoop(seconds: Double) {
+        val b = loopEnd
+        if (loopEnabled && b != null && seconds >= b) enableLoop(false)
+        seek(seconds)
+    }
+
+    /**
      * Skok za `seconds` (± 5 s dugmad). Računa od traženja koje nit još nije
      * obradila, ako ga ima — inače bi brzi dodiri jedan za drugim skakali od
      * istog starog položaja. Preko B uključene petlje nit sama vraća na A.
@@ -355,6 +365,20 @@ class StemPlayer(private val onState: () -> Unit) {
     fun enableLoop(on: Boolean) {
         loopEnabled = on && hasLoopRegion
         publishLoop()
+    }
+
+    /**
+     * Nazad na A, gde god da je glava (pre, u ili posle petlje). Ako su
+     * postavljeni i A i B, petlja se i uključi (iOS `jumpToLoopStart`).
+     * Petlja se objavi pre traženja, pa nit plejera odmah zna za nju.
+     */
+    fun jumpToLoopStart() {
+        val a = loopStart ?: return
+        if (hasLoopRegion && !loopEnabled) {
+            loopEnabled = true
+            publishLoop()
+        }
+        seek(a)
     }
 
     fun clearLoop() {

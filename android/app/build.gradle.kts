@@ -37,6 +37,9 @@ android {
         }
     }
 
+    // Demo pesme (već razdvojene) su isti fajlovi kao u iOS aplikaciji.
+    sourceSets["main"].assets.srcDir("../../Mazut/Demo")
+
     buildFeatures { compose = true }
 
     buildTypes {

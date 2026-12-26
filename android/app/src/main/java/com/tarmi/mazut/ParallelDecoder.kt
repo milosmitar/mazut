@@ -143,6 +143,8 @@ object ParallelDecoder {
         }
         val mime = format.getString(MediaFormat.KEY_MIME)
         if (!anyFormat && mime !in VERIFIED_MIMES) return null
+        // Višekanalni zvuk ide kroz `Downmix`, koji postoji samo u sekvencijalnom putu.
+        if (format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > 2) return null
         if (!format.containsKey(MediaFormat.KEY_DURATION)) return null
         val durationUs = format.getLong(MediaFormat.KEY_DURATION)
         if (durationUs < MIN_US) return null

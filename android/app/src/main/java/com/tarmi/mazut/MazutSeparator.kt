@@ -226,6 +226,9 @@ class MazutSeparator(private val context: Context) {
             val elapsed = System.currentTimeMillis() - started
             Log.i(TAG, "gotovo za ${elapsed / 1000} s: ${cache.dirFor(hash)}")
             return Result.Done(hash, files, fromCache = false, elapsedMs = elapsed)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "nema dozvole za fajl", e)
+            return Result.Failed("Mazut no longer has access to this file. Choose or share it again.")
         } catch (e: Exception) {
             Log.e(TAG, "razdvajanje je puklo", e)
             return Result.Failed(e.message ?: e.toString())

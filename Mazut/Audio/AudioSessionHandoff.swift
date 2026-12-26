@@ -9,10 +9,11 @@
 //  Every AVAudioSession setCategory / setActive call blocks the calling thread,
 //  and these come from the main thread (Thread Performance Checker flags them).
 //  So: skip the category when it's already set, skip activation when the
-//  session is already active, and activate asynchronously on iOS 27+.
+//  session is already active, and activate on a background queue.
 //
 
 import AVFoundation
+import os
 
 enum AudioSessionHandoff {
     /// Whether the session is active, as far as Mazut's own calls and the
@@ -32,28 +33,41 @@ enum AudioSessionHandoff {
 
     /// `.playback` category and an active session, then `done` (on the main
     /// thread; `false` if activation failed). Immediate when nothing needs doing.
+    ///
+    /// Plain `setActive(true)` on a private serial queue — off the main thread,
+    /// in order. Not `activate(options:completionHandler:)` (iOS 27): suspected
+    /// (not yet confirmed — see the "activate:" log line) of answering late after
+    /// returning from the background, so play() waited (no sound, or up to ~2 min).
     static func activatePlayback(_ done: @escaping (Bool) -> Void) {
         #if os(iOS)
         setPlaybackCategory()
         guard !isActive else { done(true); return }
-        let session = AVAudioSession.sharedInstance()
-        if #available(iOS 27.0, *) {
-            let requested = generation
-            session.activate(options: []) { ok, _ in
-                DispatchQueue.main.async {
-                    if ok, requested == generation { isActive = true }
-                    done(ok)
-                }
+        let requested = generation
+        sessionQueue.async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var failure: Error?
+            do { try AVAudioSession.sharedInstance().setActive(true) } catch { failure = error }
+            let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            if let failure {
+                log.error("activate failed after \(ms) ms: \(String(describing: failure), privacy: .public)")
+            } else {
+                log.info("activate: \(ms) ms")
             }
-        } else {
-            let ok = (try? session.setActive(true)) != nil
-            if ok { isActive = true }
-            done(ok)
+            DispatchQueue.main.async {
+                if failure == nil, requested == generation { isActive = true }
+                done(failure == nil)
+            }
         }
         #else
         done(true)
         #endif
     }
+
+    #if os(iOS)
+    private static let sessionQueue = DispatchQueue(label: "com.tarmi.Mazut.audioSession",
+                                                    qos: .userInitiated)
+    private static let log = Logger(subsystem: "com.tarmi.Mazut", category: "transport")
+    #endif
 
     #if os(iOS)
     private static func setPlaybackCategory() {

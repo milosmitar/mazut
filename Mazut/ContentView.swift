@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
@@ -55,6 +56,27 @@ struct TabBackgroundView: View {
     }
 }
 
+/// Something the user picked to be separated.
+private enum ImportSource {
+    case file(URL)
+    /// From the photo library; loaded only when its turn comes (may download from iCloud).
+    case video(PhotosPickerItem)
+    /// Our own copy (`ImportFiles`), ready to be separated.
+    case copied(URL)
+
+    var name: String? {
+        switch self {
+        case .file(let url), .copied(let url): return url.deletingPathExtension().lastPathComponent
+        case .video: return nil
+        }
+    }
+
+    var isCopied: Bool {
+        if case .copied = self { return true }
+        return false
+    }
+}
+
 struct ContentView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -74,6 +96,13 @@ struct ContentView: View {
     @State private var tuner = Tuner()
     @State private var stems: [Stem] = StemKind.allCases.map { Stem(kind: $0) }
     @State private var showImporter = false
+    @State private var showVideoPicker = false
+    @State private var pickedVideos: [PhotosPickerItem] = []
+    /// Songs waiting to be separated, and where the current run is ("2 of 5").
+    @State private var importQueue: [ImportSource] = []
+    @State private var importIndex = 0
+    @State private var importTotal = 0
+    @State private var importTitle = ""
     @State private var loadError: String?
     @State private var separationTask: Task<Void, Never>?
     @State private var library: [CachedSong] = []
@@ -115,6 +144,16 @@ struct ContentView: View {
     /// What the player shows: detection with the corrections laid over it. Kept,
     /// not computed on every render; `refreshShownChords()` after either changes.
     @State private var shownChords: ChordTrack?
+    /// The user's notes for the current song, and their sheet.
+    @State private var notebook = SongNotebook()
+    @State private var showChordWheel = false
+    /// What to open once the sheet that's up is gone (see `presentPlayerSheet`),
+    /// and the song it was asked for.
+    @State private var afterSheet: (songID: String?, open: () -> Void)?
+    /// Runs `afterSheet` even if the closing sheet never reports back.
+    @State private var afterSheetFallback: Task<Void, Never>?
+    /// A sheet closed by `presentPlayerSheet` is still animating out.
+    @State private var sheetClosing = false
     @State private var waveformTask: Task<Void, Never>?
     /// Short hint under the loop controls (e.g. why "Set B" was refused).
     @State private var loopHint: String?
@@ -163,6 +202,8 @@ struct ContentView: View {
         // the outer ZStack, not on `tabs`, so the player gets it too.
         .preferredColorScheme(.dark)
         .onAppear {
+            resumeImports()
+            takeInbox()   // after it: it would take these copies for leftovers
             library = StemCache.library()
             playlists = PlaylistStore.load()
             engine.onPlaybackFinished = { playNext() }
@@ -182,14 +223,26 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showImporter,
-            allowedContentTypes: [.audio],
-            allowsMultipleSelection: false
+            allowedContentTypes: [.audio, .movie],
+            allowsMultipleSelection: true
         ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                separateSong(url)
-            } else if case .failure(let error) = result {
-                loadError = error.localizedDescription
+            switch result {
+            case .success(let urls): importSongs(urls.map { .file($0) })
+            case .failure(let error): loadError = error.localizedDescription
             }
+        }
+        .photosPicker(isPresented: $showVideoPicker, selection: $pickedVideos,
+                      maxSelectionCount: 10, matching: .videos)
+        .onChange(of: pickedVideos) { _, items in
+            guard !items.isEmpty else { return }
+            pickedVideos = []
+            importSongs(items.map { .video($0) })
+        }
+        // "Open in Mazut". What arrived before this view existed is taken in onAppear.
+        .onChange(of: SongInbox.shared.urls) { takeInbox() }
+        .task {
+            let added = await Task.detached { DemoSongs.installIfNeeded() }.value
+            if added { library = StemCache.library() }
         }
         .alert("Error", isPresented: .constant(loadError != nil)) {
             Button("OK") { loadError = nil }
@@ -199,7 +252,7 @@ struct ContentView: View {
         .sheet(item: $songToAdd) { song in
             addToPlaylistSheet(song)
         }
-        .overlay { if separator.isRunning { separationOverlay } }
+        .overlay { if separationTask != nil { separationOverlay } }
     }
 
     // MARK: - Tabs (bottom menu)
@@ -325,7 +378,12 @@ struct ContentView: View {
             Button {
                 showImporter = true
             } label: {
-                Label("Separate a song", systemImage: "wand.and.stars")
+                Label("Separate songs", systemImage: "wand.and.stars")
+            }
+            Button {
+                showVideoPicker = true
+            } label: {
+                Label("From your videos", systemImage: "video")
             }
             Button {
                 openURL(downloadURL)
@@ -1196,8 +1254,50 @@ struct ContentView: View {
                         Label("Back", systemImage: "chevron.left")
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        if notebook.isPresented { notebook.showList() }
+                        else { presentPlayerSheet { notebook.showList() } }
+                    } label: {
+                        Label("Notes", systemImage: "square.and.pencil")
+                    }
+                }
             }
         }
+        .sheet(isPresented: $notebook.isPresented, onDismiss: runAfterSheet) {
+            SongNotesSheet(engine: engine, notebook: notebook)
+        }
+    }
+
+    /// The notes and the circle of fifths leave the player usable behind them, but
+    /// SwiftUI shows one sheet at a time: opening another silently did nothing.
+    /// Close the one that's up first and open the next when it's gone.
+    private func presentPlayerSheet(_ open: @escaping () -> Void) {
+        guard notebook.isPresented || showChordWheel || sheetClosing else { return open() }
+        // A second tap while the sheet is closing only replaces what comes next.
+        afterSheet = (nowPlayingID, open)
+        guard !sheetClosing else { return }
+        sheetClosing = true
+        notebook.isPresented = false
+        showChordWheel = false
+        afterSheetFallback = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { runAfterSheet() }
+        }
+    }
+
+    private func runAfterSheet() {
+        let next = afterSheet
+        cancelAfterSheet()
+        // Another song meanwhile: what was asked for (a note) isn't its.
+        if engine.isLoaded, let next, next.songID == nowPlayingID { next.open() }
+    }
+
+    private func cancelAfterSheet() {
+        afterSheetFallback?.cancel()
+        afterSheetFallback = nil
+        afterSheet = nil
+        sheetClosing = false
     }
 
     private func backToList() {
@@ -1211,6 +1311,9 @@ struct ContentView: View {
         chordTrack = nil
         chordEdits = []
         shownChords = nil
+        notebook.open(songID: nil)
+        showChordWheel = false
+        cancelAfterSheet()
         engine.unload()
         // Leaving the player silences the metronome (started there for the song).
         if metronome.isRunning {
@@ -1235,17 +1338,29 @@ struct ContentView: View {
         ZStack {
             Color.black.opacity(0.55).ignoresSafeArea()
             VStack(spacing: 16) {
-                ProgressView(value: separator.progress)
+                if importTotal > 1, importIndex > 0 {
+                    Text("Song \(importIndex) of \(importTotal)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: separator.isRunning ? separator.progress : 0)
                     .progressViewStyle(.linear)
                     .frame(width: 220)
-                Text("Separating stems… \(Int(separator.progress * 100))%")
+                Text(separator.isRunning ? "Separating stems… \(Int(separator.progress * 100))%"
+                                         : "Preparing…")
                     .font(.headline)
                     .foregroundStyle(.white)
+                Text(importTitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 220)
 
                 Button(role: .cancel) {
-                    separationTask?.cancel()
+                    cancelImports()
                 } label: {
-                    Text("Cancel")
+                    Text(importTotal > 1 ? "Cancel all" : "Cancel")
                         .font(.subheadline.bold())
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)
@@ -1268,7 +1383,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text("Separate a song")
                 .font(.title2.bold())
-            Text("Choose an audio file. It's automatically separated into 6 stems: vocals, drums, bass, guitar, piano, other.")
+            Text("Choose an audio file or a video. It's automatically separated into 6 stems: vocals, drums, bass, guitar, piano, other.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1281,6 +1396,13 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .padding(.top, 8)
+
+            Button {
+                showVideoPicker = true
+            } label: {
+                Label("From your videos", systemImage: "video")
+                    .font(.subheadline)
+            }
 
             Button {
                 openURL(downloadURL)
@@ -1462,7 +1584,14 @@ struct ContentView: View {
     private var transportHeader: some View {
         VStack(spacing: 10) {
             SongTimelineView(engine: engine, levels: waveformLevels, chords: shownChords,
-                             songID: nowPlayingID, setChord: setChord, resetChord: resetChord)
+                             songID: nowPlayingID, setChord: setChord, resetChord: resetChord,
+                             notes: notebook.notes.filter { $0.start != nil }, openNote: { note in
+                                 note.goTo(in: engine)
+                                 if notebook.isPresented { notebook.show(note) }
+                                 else { presentPlayerSheet { notebook.show(note) } }
+                             },
+                             showWheel: $showChordWheel, presentSheet: presentPlayerSheet,
+                             sheetDismissed: runAfterSheet)
 
             HStack(spacing: 26) {
                 Button {
@@ -1593,6 +1722,23 @@ struct ContentView: View {
     /// loop on/off and clear.
     private var loopBar: some View {
         HStack(spacing: 8) {
+            // Back to A (and loop on, if B is set). Always in the layout, just
+            // invisible without A, like the clear button — no row shift.
+            Button {
+                engine.jumpToLoopStart()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color("mazut_red")))
+                    .contentShape(Circle())
+            }
+            .opacity(engine.loopStart == nil ? 0 : 1)
+            .disabled(engine.loopStart == nil)
+            .accessibilityHidden(engine.loopStart == nil)
+            .accessibilityLabel("Back to A")
+
             loopPointControl("A", time: engine.loopStart,
                              set: { engine.setLoopStart(engine.currentTime) },
                              nudge: { engine.nudgeLoopStart(by: $0) })
@@ -1755,6 +1901,7 @@ struct ContentView: View {
         guard let id = nowPlayingID else { return }
         loadWaveform(songID: id, stems: songStems)
         loadChords(songID: id, stems: songStems)
+        notebook.open(songID: id)
         let saved = PracticeStore.load(songID: id)
         engine.setRate(saved.rate ?? 1)
         if let loop = saved.abLoop {
@@ -2012,54 +2159,168 @@ struct ContentView: View {
 
     // MARK: - Import
 
-    private func separateSong(_ url: URL) {
-        guard let local = copyToTemp(url) else { loadError = "Can't load the file."; return }
-        separationTask = Task {
-            do {
-                let map = try await separator.separate(url: local)
-                let assigned = StemKind.allCases.map { Stem(kind: $0) }
-                for stem in assigned { stem.url = map[stem.kind] }
-                stems = assigned
-                playQueue = []
-                autoAdvance = false
-                if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
-                try engine.load(stems: stems)
-                nowPlayingTitle = local.deletingPathExtension().lastPathComponent
-                // Song key = the name of the folder containing the stems (content hash).
-                nowPlayingID = map.values.first?.deletingLastPathComponent().lastPathComponent
-                library = StemCache.library()   // the new song is now in the cache
-                // Now Playing before restorePractice (see openCached).
-                if let cached = library.first(where: { $0.id == nowPlayingID }) {
-                    engine.setNowPlaying(title: cached.title, artist: cached.artist,
-                                         artworkURL: cached.artworkURL)
-                } else {
-                    engine.setNowPlaying(title: nowPlayingTitle ?? "Mazut")
-                }
-                restorePractice(stems: map)
-            } catch is CancellationError {
-                // The user cancelled — no error, just return to song selection.
-            } catch {
-                loadError = error.localizedDescription
+    /// Queue files (audio or video) for separation. Files that arrive while a run is
+    /// under way join it.
+    private func importSongs(_ sources: [ImportSource]) {
+        guard !sources.isEmpty else { return }
+        importQueue += sources
+        importTotal += sources.count
+        guard separationTask == nil else { return }
+        delayTask?.cancel()
+        engine.pause()
+        separationTask = Task { await runImports() }
+    }
+
+    /// Queue the songs sent from other apps. Copied right away, not when their turn
+    /// comes: they may join a running queue, and that has to survive the app being
+    /// killed. The inbox is on the same volume, so the copy is an instant clone.
+    private func takeInbox() {
+        guard Self.importsResumed else { return }   // onAppear is about to do it
+        importSongs(SongInbox.shared.takeAll().map { url in
+            guard let copy = try? ImportFiles.copy(url) else { return .file(url) }
+            ImportFiles.discardIfInbox(url)
+            return .copied(copy)
+        })
+    }
+
+    /// Stop the run and drop everything waiting *now*. A song that arrives before the
+    /// run has wound down isn't part of that: `runImports` starts a new run for it.
+    private func cancelImports() {
+        separationTask?.cancel()
+        for source in importQueue {
+            switch source {
+            case .file(let url): ImportFiles.discardIfInbox(url)
+            case .copied(let url): ImportFiles.discard(url)
+            case .video: break
             }
-            separationTask = nil
+        }
+        importQueue = []
+    }
+
+    /// Once per launch: carry on with the songs that were waiting when iOS killed the app.
+    private func resumeImports() {
+        guard !Self.importsResumed else { return }
+        Self.importsResumed = true
+        StemCache.removeUnfinished()
+        let left = ImportFiles.leftovers()
+        importSongs(left.songs.map { .copied($0) })
+        if !left.failed.isEmpty {
+            loadError = left.failed.map { "\($0): The app closed unexpectedly while separating this song." }
+                .joined(separator: "\n")
+        }
+    }
+    private static var importsResumed = false
+
+    /// Separates the queued songs one after another. A song that fails doesn't stop
+    /// the rest. A single song opens in the player; several just land in the library.
+    private func runImports() async {
+#if canImport(UIKit)
+        // The separation pauses when the screen locks (see ForegroundGate).
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+#endif
+        var last: (stems: [StemKind: URL], title: String)?
+        var failures: [String] = []
+        func failed(_ error: Error) {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            failures.append(importTotal > 1 ? "\(importTitle): \(error.localizedDescription)"
+                                            : error.localizedDescription)
+        }
+        while !importQueue.isEmpty, !Task.isCancelled {
+            // First our own copies of everything picked: they survive the app being
+            // killed while it's away, the picker's access to the originals doesn't.
+            if let i = importQueue.firstIndex(where: { !$0.isCopied }) {
+                let source = importQueue[i]
+                importTitle = source.name ?? "Video"
+                let copy: Result<URL, Error>
+                do { copy = .success(try await localCopy(of: source)) } catch { copy = .failure(error) }
+                if case .file(let url) = source { ImportFiles.discardIfInbox(url) }
+                // Cancelled meanwhile: the queue was emptied and `i` means nothing any more.
+                if Task.isCancelled {
+                    if case .success(let url) = copy { ImportFiles.discard(url) }
+                    break
+                }
+                switch copy {
+                case .success(let url): importQueue[i] = .copied(url)
+                case .failure(let error):
+                    failed(error)
+                    importQueue.remove(at: i)
+                    importIndex += 1
+                }
+                continue
+            }
+            guard case .copied(let local) = importQueue.removeFirst() else { continue }
+            defer { ImportFiles.discard(local) }
+            let title = local.deletingPathExtension().lastPathComponent
+            importIndex += 1
+            importTitle = title
+            do {
+                // Marked only in the foreground: the marker is cleared when the app
+                // leaves, so one written later would blame this song if iOS then kills
+                // the app. Both happen on the main thread, so nothing slips between.
+                while !ForegroundGate.shared.isOpen { await ForegroundGate.shared.wait() }
+                try Task.checkCancellation()
+                ImportFiles.beginAttempt(local)
+                last = (try await separator.separate(url: local), title)
+            } catch {
+                failed(error)   // cancelled by the user: no error, back to the list
+            }
+        }
+
+        let single = importTotal == 1
+        // Only after a cancel: songs that arrived behind it (see cancelImports).
+        let arrivedLate = importQueue
+        importQueue = []
+        importTotal = 0
+        importIndex = 0
+        library = StemCache.library()   // the new songs are now in the cache
+        if single, let last, !Task.isCancelled { openSeparated(last.stems, title: last.title) }
+        if !failures.isEmpty { loadError = failures.joined(separator: "\n") }
+        separationTask = nil
+        importSongs(arrivedLate)
+    }
+
+    private func localCopy(of source: ImportSource) async throws -> URL {
+        switch source {
+        case .file(let url):
+            // Off the main thread: videos are large, and iCloud files download here.
+            return try await Task.detached { try ImportFiles.copy(url) }.value
+        case .copied(let url):
+            return url
+        case .video(let item):
+            guard let video = try await item.loadTransferable(type: PickedSongVideo.self) else {
+                throw DemucsSeparator.SeparationError.audioLoad
+            }
+            return video.url
         }
     }
 
-    private func copyToTemp(_ url: URL) -> URL? {
-        let needsScope = url.startAccessingSecurityScopedResource()
-        defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
-
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("stems", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(url.lastPathComponent)
-        try? FileManager.default.removeItem(at: dest)
+    /// Open a freshly separated song in the player.
+    private func openSeparated(_ map: [StemKind: URL], title: String) {
+        let assigned = StemKind.allCases.map { Stem(kind: $0) }
+        for stem in assigned { stem.url = map[stem.kind] }
+        stems = assigned
+        playQueue = []
+        autoAdvance = false
+        if !engine.isLoaded { bpmBeforePlayer = metronome.bpm }
         do {
-            try FileManager.default.copyItem(at: url, to: dest)
-            return dest
+            try engine.load(stems: stems)
         } catch {
-            return nil
+            loadError = error.localizedDescription
+            backToList()   // see openCached
+            return
         }
+        nowPlayingTitle = title
+        // Song key = the name of the folder containing the stems (content hash).
+        nowPlayingID = map.values.first?.deletingLastPathComponent().lastPathComponent
+        // Now Playing before restorePractice (see openCached).
+        if let cached = library.first(where: { $0.id == nowPlayingID }) {
+            engine.setNowPlaying(title: cached.title, artist: cached.artist,
+                                 artworkURL: cached.artworkURL)
+        } else {
+            engine.setNowPlaying(title: title)
+        }
+        restorePractice(stems: map)
     }
 
     /// m:ss.s — for loop boundaries, where tenths matter.

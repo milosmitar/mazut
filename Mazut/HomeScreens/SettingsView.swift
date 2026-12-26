@@ -44,6 +44,11 @@ struct SettingsView: View {
                     } label: {
                         Label("Privacy Policy", systemImage: "hand.raised")
                     }
+                    NavigationLink {
+                        MusicCreditsView()
+                    } label: {
+                        Label("Music Credits", systemImage: "music.note")
+                    }
                 }
 
                 Section("About") {
@@ -83,6 +88,30 @@ struct SettingsView: View {
     }
 }
 
+/// Credits for the bundled demo songs — required by their licence (CC BY),
+/// including the note that the recordings were changed.
+struct MusicCreditsView: View {
+    var body: some View {
+        List {
+            ForEach(DemoSongs.all) { song in
+                Section {
+                    LabeledContent("Song", value: song.title)
+                    LabeledContent("Artist", value: song.artist)
+                    Link("Source", destination: song.sourceURL)
+                    Link("License: \(song.license)", destination: song.licenseURL)
+                }
+            }
+            Section {
+                Text("The demo songs were separated into stems for Mazut. The artists don't endorse the app.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Music Credits")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 /// In-app privacy policy. Describes what the app actually does with data —
 /// keep it in sync when adding anything that touches the network or user data.
 struct PrivacyPolicyView: View {
@@ -100,7 +129,7 @@ struct PrivacyPolicyView: View {
         Item(title: "Microphone",
              body: "The microphone is used only while you use the timing check in the Metronome or the Find the Note drill. Sound is analyzed in real time on your device and is never recorded to a file or sent anywhere. You can turn microphone access off at any time in Settings › Mazut."),
         Item(title: "Photos and files",
-             body: "Videos, photos and documents you add to the Learning tab are copied into the app's private storage on your device. Mazut only sees the items you pick yourself."),
+             body: "Videos, photos and documents you add to the Learning tab are copied into the app's private storage on your device. From videos you import as songs, only the sound is used. Mazut only sees the items you pick yourself or send to it from another app."),
         Item(title: "YouTube",
              body: "YouTube links you add are played with YouTube's standard embedded player, and their titles and thumbnails are loaded from YouTube. When you do this, YouTube receives the request just as it would in a browser, and its own privacy policy applies (policies.google.com/privacy)."),
         Item(title: "Links to other websites",
@@ -114,7 +143,7 @@ struct PrivacyPolicyView: View {
     var body: some View {
         List {
             Section {
-                Text("Last updated: November 3, 2026")
+                Text("Last updated: December 23, 2026")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

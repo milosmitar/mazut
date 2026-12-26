@@ -1,5 +1,13 @@
 package com.tarmi.mazut.ui
 
+import com.tarmi.mazut.DemoSongs
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.platform.LocalContext
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -237,7 +245,43 @@ private fun Footer(songs: List<CachedSong>) {
         fontSize = 13.sp, color = MazutSecondary,
         modifier = Modifier.padding(horizontal = SIDE, vertical = 10.dp),
     )
+    MusicCreditsButton(Modifier.padding(horizontal = SIDE - 12.dp))
 }
+
+/**
+ * Potpis demo pesama (CC BY ga traži, zajedno sa napomenom da je snimak
+ * menjan). Na iOS-u stoji u Settings, kojih ovde nema — zato je na dnu liste,
+ * i ostaje tu i kad se demo pesme obrišu, jer su i dalje u aplikaciji.
+ */
+@Composable
+private fun MusicCreditsButton(modifier: Modifier = Modifier) {
+    var open by remember { mutableStateOf(false) }
+    TextButton(onClick = { open = true }, modifier = modifier) {
+        Text("Demo song credits", fontSize = 13.sp, color = MazutSecondary)
+    }
+    if (!open) return
+    val context = LocalContext.current
+    val songs = remember { DemoSongs.all(context) }
+    AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text("Music Credits") },
+        text = {
+            Text(buildAnnotatedString {
+                songs.forEach { song ->
+                    append("“${song.title}” by ${song.artist}\n")
+                    withLink(LinkAnnotation.Url(song.sourceUrl, LINK_STYLE)) { append("Source") }
+                    append(" · ")
+                    withLink(LinkAnnotation.Url(song.licenseUrl, LINK_STYLE)) { append(song.license) }
+                    append("\n\n")
+                }
+                append("Separated into stems for Mazut. The artists don't endorse the app.")
+            })
+        },
+        confirmButton = { TextButton(onClick = { open = false }) { Text("OK") } },
+    )
+}
+
+private val LINK_STYLE = TextLinkStyles(SpanStyle(textDecoration = TextDecoration.Underline))
 
 /**
  * Meni „Dodaj novu“ — pluta nad listom. Materijal ispod, boja preko njega na
@@ -270,7 +314,7 @@ private fun AddNewButton(onPick: () -> Unit, onDownload: () -> Unit, modifier: M
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(
-                text = { Text("Separate a song") },
+                text = { Text("Separate songs or videos") },
                 leadingIcon = {
                     Icon(painterResource(R.drawable.ic_wand), null, Modifier.size(20.dp))
                 },
@@ -302,7 +346,7 @@ private fun EmptyState(onPick: () -> Unit, onDownload: () -> Unit) {
         Text("Separate a song", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
         Spacer(Modifier.height(8.dp))
         Text(
-            "Choose an audio file. It's automatically separated into 6 stems: " +
+            "Choose an audio file or a video. It's automatically separated into 6 stems: " +
                 "vocals, drums, bass, guitar, piano, other. The first time takes " +
                 "about five minutes; after that it's instant, from the cache.",
             fontSize = 15.sp, color = MazutSecondary, textAlign = TextAlign.Center,
@@ -322,6 +366,7 @@ private fun EmptyState(onPick: () -> Unit, onDownload: () -> Unit) {
             Spacer(Modifier.width(6.dp))
             Text("Download songs", color = MazutSecondary, fontSize = 15.sp)
         }
+        MusicCreditsButton()
     }
 }
 

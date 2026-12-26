@@ -85,11 +85,37 @@ nonisolated enum StemCache {
             ? dir : nil
     }
 
+    /// Present while a song is being separated. All six files exist from the first
+    /// moment, so without it a run killed half-way would look like a finished song.
+    private static func unfinishedMarker(_ dir: URL) -> URL {
+        dir.appendingPathComponent(".unfinished")
+    }
+
+    static func markUnfinished(key: String) throws {
+        try Data().write(to: unfinishedMarker(directory(for: key)))
+    }
+
+    static func markFinished(key: String) {
+        guard let dir = existingDirectory(for: key) else { return }
+        try? FileManager.default.removeItem(at: unfinishedMarker(dir))
+    }
+
+    /// Delete what killed separations left behind. Only at launch, before a new
+    /// one starts.
+    static func removeUnfinished() {
+        let fm = FileManager.default
+        let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        for dir in dirs where fm.fileExists(atPath: unfinishedMarker(dir).path) {
+            try? fm.removeItem(at: dir)
+        }
+    }
+
     /// Map of stems if all 6 files are present, otherwise nil (cache miss).
     /// Looks for .m4a, falling back to .wav (for older caches).
     static func stems(for key: String) -> [StemKind: URL]? {
         let fm = FileManager.default
         let dir = root.appendingPathComponent(key, isDirectory: true)
+        guard !fm.fileExists(atPath: unfinishedMarker(dir).path) else { return nil }
         var map: [StemKind: URL] = [:]
         for kind in StemKind.allCases {
             let m4a = dir.appendingPathComponent("\(kind.rawValue).\(stemExtension)")
@@ -196,6 +222,24 @@ nonisolated enum StemCache {
             meta["name"] = name
             meta["date"] = date
         }
+    }
+
+    /// Add an already separated song (a demo). Assembled aside and moved into place
+    /// in one step, so an interrupted copy never shows up as a finished song.
+    static func install(key: String, stems: [StemKind: URL], name: String, artist: String) throws {
+        let fm = FileManager.default
+        let staging = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        for (kind, url) in stems {
+            try fm.copyItem(at: url, to: staging.appendingPathComponent("\(kind.rawValue).\(stemExtension)"))
+        }
+        let meta = ["name": name, "artist": artist, "date": ISO8601DateFormatter().string(from: Date())]
+        try JSONSerialization.data(withJSONObject: meta)
+            .write(to: staging.appendingPathComponent("meta.json"))
+        let dest = root.appendingPathComponent(key, isDirectory: true)
+        try? fm.removeItem(at: dest)   // leftovers of an unfinished separation
+        try fm.moveItem(at: staging, to: dest)
     }
 
     /// All cached songs, newest first.
