@@ -103,7 +103,6 @@ nonisolated enum LearningStore {
     static let iCloudContainerID = "iCloud.com.tarmi.Mazut"
 
     private struct State {
-        var prepared = false
         var saveCount = 0
         /// Directories already created this launch — `root` and `mediaDirectory`
         /// are read per thumbnail row, and a createDirectory call per read is a
@@ -142,15 +141,13 @@ nonisolated enum LearningStore {
 
     // MARK: - iCloud (on request only)
 
-    private static let restoredKey = "learningAutomaticSyncUndone"
-
     /// nil when signed out of iCloud or when it is switched off for the app. Blocks.
     private static func container() -> URL? {
         guard FileManager.default.ubiquityIdentityToken != nil else { return nil }
         return FileManager.default.url(forUbiquityContainerIdentifier: iCloudContainerID)
     }
 
-    /// Not "MazutLearning": that folder belongs to the short-lived automatic sync.
+    /// Not "MazutLearning": one early build synced there by itself.
     private static func cloudRoot() throws -> URL {
         guard let container = container() else { throw LearningCloudSync.SyncError.noICloud }
         return container.appendingPathComponent("MazutLearningSync", isDirectory: true)
@@ -170,32 +167,12 @@ nonisolated enum LearningStore {
         try await onIOQueue { try LearningCloudSync.status(local: root, cloud: cloudRoot()) }
     }
 
-    /// Runs before every `load()`: brings back a library the automatic sync moved
-    /// to iCloud. Until that succeeds `load()` answers `.unavailable`, so an empty
-    /// library is never shown (or edited) in its place.
-    private static func prepareOnIOQueue() {
-        guard !state.withLock({ $0.prepared }) else { return }
-        let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: restoredKey), let container = container() {
-            do {
-                try LearningCloudSync.restoreAutomaticLibrary(
-                    from: container.appendingPathComponent("MazutLearning", isDirectory: true), to: root)
-                defaults.set(true, forKey: restoredKey)
-            } catch {
-                Logger(subsystem: "com.tarmi.Mazut", category: "learning")
-                    .error("Learning restore failed: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-        }
-        state.withLock { $0.prepared = true }
-    }
-
     // MARK: - Index (folders.json)
 
     enum LoadResult {
         case loaded(LearningFolder)
-        /// The library can't be read right now (still coming back from iCloud,
-        /// or a transient read error). The caller must NOT let the user
+        /// The library can't be read right now (a transient read error). The
+        /// caller must NOT let the user
         /// edit, or the next save() would replace the real library with a stub.
         case unavailable
     }
@@ -208,8 +185,6 @@ nonisolated enum LearningStore {
     }
 
     private static func loadOnIOQueue() -> LoadResult {
-        prepareOnIOQueue()
-        guard state.withLock({ $0.prepared }) else { return .unavailable }
         let empty = LearningFolder(id: rootID, name: "Learning")
         let url = indexURL
         guard FileManager.default.fileExists(atPath: url.path) else { return .loaded(empty) }

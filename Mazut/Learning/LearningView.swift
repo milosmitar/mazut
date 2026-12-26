@@ -93,8 +93,8 @@ struct LearningTab: View {
     /// False until a load actually returns the library. Editing before that would
     /// save a tree built on the empty placeholder and overwrite the real index.
     @State private var isLoaded = false
-    /// The library is still coming back from iCloud (`LearningStore.prepareOnIOQueue`).
-    @State private var isWaitingForICloud = false
+    /// The library exists but couldn't be read; `reload()` keeps trying.
+    @State private var isUnreadable = false
     @State private var sync = LearningSync()
 
     var body: some View {
@@ -103,8 +103,8 @@ struct LearningTab: View {
                 TabBackgroundView()
                 if isLoaded {
                     LearningFolderView(path: [], root: $root)
-                } else if isWaitingForICloud {
-                    ProgressView("Waiting for your library from iCloud…")
+                } else if isUnreadable {
+                    ProgressView("Couldn't read your library. Trying again…")
                 } else {
                     ProgressView()
                 }
@@ -113,7 +113,7 @@ struct LearningTab: View {
         .environment(sync)
         .task {
             await reload()
-            // Backing off: while offline every attempt finds the same nothing.
+            // Backing off while the library can't be read.
             var delay = 15.0
             while !isLoaded && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(delay))
@@ -149,11 +149,11 @@ struct LearningTab: View {
         case .loaded(let fresh):
             if fresh != root { root = fresh }
             isLoaded = true
-            isWaitingForICloud = false
+            isUnreadable = false
         case .unavailable:
             // Keep showing what we have (if already loaded), but never let the
             // user edit a placeholder.
-            if !isLoaded { isWaitingForICloud = true }
+            if !isLoaded { isUnreadable = true }
         }
     }
 }
@@ -689,7 +689,7 @@ private struct ClipPreviewSheet: View {
                     case .loading:
                         ProgressView("Loading…")
                     case .failed(let message):
-                        ContentUnavailableView("Couldn't load the file", systemImage: "icloud.slash",
+                        ContentUnavailableView("Couldn't load the file", systemImage: "exclamationmark.triangle",
                                                description: Text(message))
                     case .ready(let url):
                         localMediaView(url)
@@ -753,7 +753,9 @@ private struct ClipPreviewSheet: View {
     private func prepareMedia() async {
         guard let url = LearningStore.mediaURL(for: clip) else { return }   // YouTube
         guard FileManager.default.fileExists(atPath: url.path) else {
-            media = .failed("The file isn't on this device yet. Sync with iCloud from the Learning tab.")
+            media = .failed(LearningSync.isOffered
+                ? "The file isn't on this device yet. Sync with iCloud from the Learning tab."
+                : "The file is missing from this device. Delete this item and add it again.")
             return
         }
         if case .video = clip.source { player = AVPlayer(url: url) }
