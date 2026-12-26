@@ -36,6 +36,13 @@ Targets iOS/macOS (deployment target 26.0, Swift 5.0, bundle id `com.tarmi.Mazut
 There is no test target, no linter config, and no CI. "Verify" means run in the
 simulator/device: pick a song → "Razdvoj pesmu" → listen to the 6 stems.
 
+Branches (iOS): `main` runs the **Debug** configuration, `prod` runs **Release**; the only
+difference between them is `LaunchAction` in `Mazut.xcscheme` — keep it when merging `main` into
+`prod`. Work goes to `main`; builds for TestFlight / App Store are archived from `prod`. Archive is
+Release on both. The "Download songs" link is compiled only under `#if DEBUG`, so it is never in a
+Release binary. Debug builds with Swift `-O` too (set in the project), otherwise separation on
+`main` would crawl; set it back to `-Onone` locally when stepping through code.
+
 The Core ML model (`Mazut/HTDemucs6sCore.mlpackage`, **fp16 compute / fp32 I/O, weights
 ~72 MB**) is committed via **Git LFS**. After cloning without LFS: `git lfs install &&
 git lfs pull`. Without the model file the app throws `SeparationError.modelMissing` at
@@ -235,7 +242,7 @@ Separation is **GPU-bound in Release**: ~720 ms/segment, ~22 s for a 3.5-min son
 AAC write ~77 ms) hides behind GPU inference; `DemucsSeparator` logs a `[Mazut] profil/segment`
 line (os_log, subsystem `com.tarmi.Mazut`) with the breakdown.
 
-**Never profile/benchmark separation in Debug.** Swift `-Onone` inflates the vDSP DSP loops
+**Never profile/benchmark separation in an `-Onone` build** (Debug used to be one). Swift `-Onone` inflates the vDSP DSP loops
 (`DemucsDSP` STFT/ISTFT) ~50–60× (ISTFT 96 ms → ~5600 ms), making it falsely look
 CPU/ISTFT-bound. The real bottleneck is the model, so speed work means model precision, not
 the Swift DSP — which is already near the `.cpuAndGPU` ceiling.

@@ -78,10 +78,13 @@ private enum ImportSource {
 }
 
 struct ContentView: View {
-    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    /// External source for songs (opens in the browser).
+    #if DEBUG
+    @Environment(\.openURL) private var openURL
+    /// External source for songs (opens in the browser). Debug builds only: it
+    /// must not be compiled into anything that goes to App Store Connect.
     private let downloadURL = URL(string: "https://st-tancpol.ru/music")!
+    #endif
 
     // Shared instance: SwiftUI can run a view's initializer multiple times,
     // and every `StemMixerEngine()` would re-bind the global bridges (remote
@@ -385,11 +388,13 @@ struct ContentView: View {
             } label: {
                 Label("From your videos", systemImage: "video")
             }
+            #if DEBUG
             Button {
                 openURL(downloadURL)
             } label: {
                 Label("Download songs", systemImage: "globe")
             }
+            #endif
         } label: {
             Label("Add new", systemImage: "plus")
                 .font(.headline)
@@ -1404,12 +1409,14 @@ struct ContentView: View {
                     .font(.subheadline)
             }
 
+            #if DEBUG
             Button {
                 openURL(downloadURL)
             } label: {
                 Label("Download songs", systemImage: "globe")
                     .font(.subheadline)
             }
+            #endif
             Spacer()
         }
     }

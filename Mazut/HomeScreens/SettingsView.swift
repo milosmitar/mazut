@@ -133,7 +133,7 @@ struct PrivacyPolicyView: View {
         Item(title: "YouTube",
              body: "YouTube links you add are played with YouTube's standard embedded player, and their titles and thumbnails are loaded from YouTube. When you do this, YouTube receives the request just as it would in a browser, and its own privacy policy applies (policies.google.com/privacy)."),
         Item(title: "Links to other websites",
-             body: "\"Download songs\" opens an external website in your browser. Mazut is not responsible for the content or privacy practices of other sites."),
+             body: "Some links, such as the sources in Music Credits, open an external website in your browser. Mazut is not responsible for the content or privacy practices of other sites."),
         Item(title: "Children",
              body: "Mazut does not knowingly collect any data from anyone, including children."),
         Item(title: "Changes",
