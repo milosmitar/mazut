@@ -36,11 +36,12 @@ Targets iOS/macOS (deployment target 26.0, Swift 5.0, bundle id `com.tarmi.Mazut
 There is no test target, no linter config, and no CI. "Verify" means run in the
 simulator/device: pick a song → "Razdvoj pesmu" → listen to the 6 stems.
 
-Two shared schemes over the same target: **Mazut** (Run = Debug) and **Mazut Release** (Run =
-Release). Branches (iOS): work goes to `main`; builds for TestFlight / App Store are archived from
-`prod`, where the "Mazut" scheme runs Release too. That `LaunchAction` in `Mazut.xcscheme` is the only
-difference between the branches — keep it when merging `main` into `prod`. Archive is Release in
-both schemes on both branches. The "Download songs" link is compiled only under `#if DEBUG`, so it is never in a
+Two shared schemes over the same target: **Mazut** (Run and Archive = Debug, icon `AppIconTest`
+with a TEST ribbon) and **Mazut Release** (Release everywhere, icon `AppIcon`). Work goes to
+`main`; App Store builds are archived from `prod` with "Mazut Release". On `prod` the "Mazut" scheme
+is Release too (`LaunchAction` and `ArchiveAction` in `Mazut.xcscheme`) — the only difference
+between the branches, keep it when merging `main` into `prod`. A Debug archive may go only to the
+team, as **TestFlight Internal Only** in Distribute App, never to external testing or review. The "Download songs" link is compiled only under `#if DEBUG`, so it is never in a
 Release binary. Debug builds with Swift `-O` too (set in the project), otherwise separation on
 `main` would crawl; set it back to `-Onone` locally when stepping through code.
 
