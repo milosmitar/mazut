@@ -140,11 +140,10 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    video (picked via `PhotosPicker`, copied into the library's `Media/` folder)
    or a YouTube link (`ClipSource.youtube(videoID:)`). Folders/clips persist as JSON in
    `LearningStore` (mirrors `PlaylistStore`) under `<Application Support>/MazutLearning/`.
-   `LearningStore` also has iCloud sync code (container `iCloud.com.tarmi.Mazut`), but it is
-   **inactive**: the app has no iCloud entitlement yet (needs a paid developer account), so
-   `url(forUbiquityContainerIdentifier:)` returns nil and the library stays local. Enabling it
-   means adding the iCloud capability (iCloud Documents + that container) in Signing &
-   Capabilities. This is the **only feature in the app that touches the network**: YouTube playback embeds the standard iframe player in a `WKWebView`
+   It syncs through iCloud Documents (container `iCloud.com.tarmi.Mazut`, `Mazut/Mazut.entitlements`,
+   on since 2026-12-26): `prepare()` moves the local library into the container once; signed out of
+   iCloud it stays local. Songs, notes, chord edits and playlists are **not** synced.
+   This is the **only feature in the app that touches the network**: YouTube playback embeds the standard iframe player in a `WKWebView`
    (`YouTubePlayerView`) since there's no way to get a directly playable URL from a YouTube
    link without violating its terms; thumbnails/titles come from YouTube's public
    `img.youtube.com` and `oembed` endpoints. Local clips play via AVKit's `VideoPlayer`.
