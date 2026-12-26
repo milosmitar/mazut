@@ -91,9 +91,9 @@ private struct PickedVideo: Transferable {
 struct LearningTab: View {
     @State private var root: LearningFolder = LearningFolder(id: LearningStore.rootID, name: "Learning")
     /// False until a load actually returns the library. Editing before that would
-    /// save a tree built on the empty placeholder and overwrite the real (iCloud) index.
+    /// save a tree built on the empty placeholder and overwrite the real index.
     @State private var isLoaded = false
-    /// The index exists in iCloud but isn't on this device yet.
+    /// The library is still coming back from iCloud (`LearningStore.prepareOnIOQueue`).
     @State private var isWaitingForICloud = false
     @State private var sync = LearningSync()
 
@@ -112,14 +112,8 @@ struct LearningTab: View {
         }
         .environment(sync)
         .task {
-            await LearningStore.prepare()
-            // Before the first load, so the arrival of a not-yet-downloaded
-            // index triggers a reload.
-            sync.start()
             await reload()
-            // Fallback in case no metadata update arrives (e.g. still offline).
-            // Backing off: while offline every attempt finds the same nothing,
-            // and each one occupies the I/O queue saves go through.
+            // Backing off: while offline every attempt finds the same nothing.
             var delay = 15.0
             while !isLoaded && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(delay))
@@ -127,9 +121,20 @@ struct LearningTab: View {
                 delay = min(delay * 2, 300)
             }
         }
-        // Another device changed the library. Thumbnails arriving bump only
-        // `revision`, which the rows read; they don't need the index re-read.
-        .onChange(of: sync.indexRevision) {
+        .disabled(sync.isRunning)
+        .overlay {
+            if sync.isRunning {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(sync.total > 0 ? "Syncing \(min(sync.done + 1, sync.total)) of \(sync.total)…" : "Syncing with iCloud…")
+                    Text("Keep Mazut open.").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(24)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        // The library on disk changed under the tree shown here.
+        .onChange(of: sync.revision) {
             Task { await reload() }
         }
     }
@@ -138,8 +143,7 @@ struct LearningTab: View {
         let savesBefore = LearningStore.saveCount
         let result = await LearningStore.load()
         // A local edit was saved while this load ran, so the result may predate
-        // it. The in-memory tree is newer; that save's own iCloud update bumps
-        // `indexRevision` and loads again afterwards.
+        // it. The in-memory tree is newer.
         guard LearningStore.saveCount == savesBefore else { return }
         switch result {
         case .loaded(let fresh):
@@ -175,6 +179,9 @@ private struct LearningFolderView: View {
     @State private var isImporting = false
     @State private var importError: String?
     @State private var playingClip: LearningClip?
+    @State private var showSyncPrompt = false
+    @State private var syncMessage = ""
+    @State private var syncResult: String?
 
     private var folder: LearningFolder? { LearningStore.folder(at: path, in: root) }
     private var subfolders: [LearningFolder] { folder?.subfolders ?? [] }
@@ -221,7 +228,19 @@ private struct LearningFolderView: View {
             }
         }
         .modifier(FolderChrome(isRoot: path.isEmpty, title: folder?.name ?? "Folder",
-                               addMenu: addMenu, showsEdit: !clips.isEmpty))
+                               addMenu: addMenu, syncButton: syncButton,
+                               showsEdit: !clips.isEmpty))
+        .alert("Sync with iCloud", isPresented: $showSyncPrompt) {
+            Button("Cancel", role: .cancel) {}
+            Button("Sync Now") { startSync() }
+        } message: {
+            Text(syncMessage)
+        }
+        .alert("iCloud", isPresented: .constant(syncResult != nil)) {
+            Button("OK") { syncResult = nil }
+        } message: {
+            Text(syncResult ?? "")
+        }
         .alert("New Folder", isPresented: $showNewSubfolderAlert) {
             TextField("Name", text: $newSubfolderName)
             Button("Cancel", role: .cancel) {}
@@ -429,7 +448,7 @@ private struct LearningFolderView: View {
                     }
                 }
             default:
-                // Reading `revision` re-renders this once an iCloud thumbnail arrives.
+                // Reading `revision` re-renders this once a sync brings the thumbnail.
                 let _ = sync.revision
                 if let img = cachedThumbnail(LearningStore.thumbnailURL(for: clip)) {
                     img.resizable().aspectRatio(contentMode: .fill)
@@ -440,6 +459,58 @@ private struct LearningFolderView: View {
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - iCloud sync (only when asked)
+
+    private var syncButton: some View {
+        Button { askToSync() } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.icloud")
+        }
+        .accessibilityLabel("Sync with iCloud")
+    }
+
+    private func askToSync() {
+        Task {
+            do {
+                let status = try await LearningStore.syncStatus()
+                var lines = ["Folders and items you added are copied to your iCloud, and what you added on your other devices is copied here."]
+                if status.bytesToUpload > 0 {
+                    let size = ByteCountFormatter.string(fromByteCount: status.bytesToUpload, countStyle: .file)
+                    lines.append("New files to upload: \(size). You need that much free space in iCloud.")
+                }
+                if status.isICloudFull {
+                    lines.append("Your iCloud is full: \(status.filesUploading) files from the last sync are waiting for free space.")
+                } else if status.filesUploading > 0 {
+                    lines.append("\(status.filesUploading) files from the last sync are still uploading.")
+                }
+                if let last = sync.lastSync {
+                    lines.append("Last sync: \(last.formatted(date: .abbreviated, time: .shortened)).")
+                }
+                syncMessage = lines.joined(separator: "\n\n")
+                showSyncPrompt = true
+            } catch {
+                syncResult = error.localizedDescription
+            }
+        }
+    }
+
+    private func startSync() {
+        Task {
+            do {
+                let summary = try await sync.run()
+                var lines = ["Sent to iCloud: \(summary.uploaded). Received: \(summary.downloaded)."]
+                if summary.uploaded > 0 {
+                    lines.append("iOS uploads the files in the background, which can take a while.")
+                }
+                if summary.missing > 0 {
+                    lines.append("\(summary.missing) files aren't in iCloud yet. Sync again later.")
+                }
+                syncResult = lines.joined(separator: "\n\n")
+            } catch {
+                syncResult = error.localizedDescription
+            }
+        }
     }
 
     // MARK: - Folder actions
@@ -472,8 +543,7 @@ private struct LearningFolderView: View {
                     return
                 }
                 let title = "Video \(clips.count + 1)"
-                // Off the main thread: a coordinated copy of a large video into
-                // the iCloud container can block for a long time.
+                // Off the main thread: copying a large video can take a while.
                 let source = picked.url
                 let clip = try await Task.detached {
                     try LearningStore.importVideo(from: source, title: title)
@@ -617,7 +687,7 @@ private struct ClipPreviewSheet: View {
                 default:
                     switch media {
                     case .loading:
-                        ProgressView(LearningStore.isUsingICloud ? "Downloading from iCloud…" : "Loading…")
+                        ProgressView("Loading…")
                     case .failed(let message):
                         ContentUnavailableView("Couldn't load the file", systemImage: "icloud.slash",
                                                description: Text(message))
@@ -680,19 +750,14 @@ private struct ClipPreviewSheet: View {
         }
     }
 
-    /// Videos/photos/documents synced from another device may still be
-    /// placeholders here — download them before handing the URL to a player.
     private func prepareMedia() async {
         guard let url = LearningStore.mediaURL(for: clip) else { return }   // YouTube
-        do {
-            try await LearningStore.ensureDownloaded(url)
-            if case .video = clip.source { player = AVPlayer(url: url) }
-            media = .ready(url)
-        } catch is CancellationError {
-            // Sheet closed while downloading.
-        } catch {
-            media = .failed(error.localizedDescription)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            media = .failed("The file isn't on this device yet. Sync with iCloud from the Learning tab.")
+            return
         }
+        if case .video = clip.source { player = AVPlayer(url: url) }
+        media = .ready(url)
     }
 
     private enum MediaState {
@@ -750,15 +815,18 @@ private struct DocumentPreview: View {
 
 /// Title + toolbar of a folder screen: the App Store–style tab header on the
 /// root (with the menu button), a plain inline bar on subfolders.
-private struct FolderChrome<AddMenu: View>: ViewModifier {
+private struct FolderChrome<AddMenu: View, SyncButton: View>: ViewModifier {
     let isRoot: Bool
     let title: String
     let addMenu: AddMenu
+    /// Root only.
+    let syncButton: SyncButton
     let showsEdit: Bool
 
     func body(content: Content) -> some View {
         if isRoot {
             content.tabHeader(title) {
+                if LearningSync.isOffered { syncButton }
                 addMenu
                 if showsEdit { EditButton() }
             }

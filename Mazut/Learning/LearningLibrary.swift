@@ -5,9 +5,9 @@
 //  Model and on-disk storage for the Learning tab: user-created, nestable
 //  folders holding items — local videos, photos, and documents copied into
 //  the app's storage, or YouTube links referenced by video ID. Stored as
-//  JSON + media files under MazutLearning/ — in the app's iCloud container when
-//  the user is signed in to iCloud (synced across their devices), otherwise in
-//  <Application Support>/. Separate from the stem cache.
+//  JSON + media files under <Application Support>/MazutLearning/. Copied to and
+//  from iCloud only when the user asks (`LearningCloudSync`). Separate from the
+//  stem cache.
 //
 
 import Foundation
@@ -97,14 +97,13 @@ nonisolated struct LearningFolder: Identifiable, Codable, Hashable {
 
 nonisolated enum LearningStore {
 
-    // MARK: - Location (iCloud container or local fallback)
+    // MARK: - Location
 
     /// Must match the container registered under Signing & Capabilities → iCloud.
     static let iCloudContainerID = "iCloud.com.tarmi.Mazut"
 
     private struct State {
         var prepared = false
-        var cloudRoot: URL?
         var saveCount = 0
         /// Directories already created this launch — `root` and `mediaDirectory`
         /// are read per thumbnail row, and a createDirectory call per read is a
@@ -112,23 +111,16 @@ nonisolated enum LearningStore {
         var createdDirectories: Set<String> = []
     }
 
-    private static let log = Logger(subsystem: "com.tarmi.Mazut", category: "learning")
     private static let state = OSAllocatedUnfairLock(initialState: State())
 
-    /// Serial queue for all index I/O and the (blocking) container lookup, so
-    /// coordinated reads/writes never run on the main thread and stay ordered.
+    /// Serial queue for all index I/O and the (blocking) sync, so they never run
+    /// on the main thread and stay ordered.
     private static let io = DispatchQueue(label: "com.tarmi.Mazut.learning-io", qos: .userInitiated)
 
-    /// <Application Support>/MazutLearning/ — used when iCloud is unavailable
-    /// (signed out, capability missing) and as the source for the one-time migration.
-    private static var localRoot: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("MazutLearning", isDirectory: true)
-    }
-
-    /// <iCloud container>/MazutLearning/ once `prepare()` found the container, else the local root.
+    /// <Application Support>/MazutLearning/
     private static var root: URL {
-        ensureDirectory(state.withLock { $0.cloudRoot } ?? localRoot)
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return ensureDirectory(base.appendingPathComponent("MazutLearning", isDirectory: true))
     }
 
     private static func ensureDirectory(_ dir: URL) -> URL {
@@ -136,9 +128,6 @@ nonisolated enum LearningStore {
         if isNew { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         return dir
     }
-
-    /// True when folders and media live in (and sync through) iCloud.
-    static var isUsingICloud: Bool { state.withLock { $0.cloudRoot != nil } }
 
     private static var indexURL: URL { root.appendingPathComponent("folders.json") }
 
@@ -151,116 +140,67 @@ nonisolated enum LearningStore {
     /// container for whatever lives at the root of the Learning tab.
     static let rootID = "root"
 
-    /// Resolve the iCloud container and move any local library into it. Must run
-    /// (and finish) before the first `load()`; cheap no-op after the first call.
-    static func prepare() async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            io.async {
-                prepareOnIOQueue()
-                cont.resume()
-            }
+    // MARK: - iCloud (on request only)
+
+    private static let restoredKey = "learningAutomaticSyncUndone"
+
+    /// nil when signed out of iCloud or when it is switched off for the app. Blocks.
+    private static func container() -> URL? {
+        guard FileManager.default.ubiquityIdentityToken != nil else { return nil }
+        return FileManager.default.url(forUbiquityContainerIdentifier: iCloudContainerID)
+    }
+
+    /// Not "MazutLearning": that folder belongs to the short-lived automatic sync.
+    private static func cloudRoot() throws -> URL {
+        guard let container = container() else { throw LearningCloudSync.SyncError.noICloud }
+        return container.appendingPathComponent("MazutLearningSync", isDirectory: true)
+    }
+
+    private static func onIOQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            io.async { cont.resume(with: Result { try work() }) }
         }
     }
 
+    static func sync(progress: @escaping @Sendable (Int, Int) -> Void) async throws -> LearningCloudSync.Summary {
+        try await onIOQueue { try LearningCloudSync.run(local: root, cloud: cloudRoot(), progress: progress) }
+    }
+
+    static func syncStatus() async throws -> LearningCloudSync.Status {
+        try await onIOQueue { try LearningCloudSync.status(local: root, cloud: cloudRoot()) }
+    }
+
+    /// Runs before every `load()`: brings back a library the automatic sync moved
+    /// to iCloud. Until that succeeds `load()` answers `.unavailable`, so an empty
+    /// library is never shown (or edited) in its place.
     private static func prepareOnIOQueue() {
         guard !state.withLock({ $0.prepared }) else { return }
-        defer { state.withLock { $0.prepared = true } }
-
-        let fm = FileManager.default
-        // `url(forUbiquityContainerIdentifier:)` returns nil when signed out of
-        // iCloud or when the app lacks the iCloud entitlement → stay local.
-        guard fm.ubiquityIdentityToken != nil,
-              let container = fm.url(forUbiquityContainerIdentifier: iCloudContainerID)
-        else { return }
-
-        let cloudRoot = container.appendingPathComponent("MazutLearning", isDirectory: true)
-        try? fm.createDirectory(at: cloudRoot.appendingPathComponent("Media", isDirectory: true),
-                                withIntermediateDirectories: true)
-
-        // If a local library exists but can't be merged yet (cloud index not
-        // downloadable, e.g. offline), keep using local storage this launch and
-        // retry on the next one rather than hiding the user's local items.
-        guard migrateLocalLibrary(into: cloudRoot) else { return }
-        state.withLock { $0.cloudRoot = cloudRoot }
-    }
-
-    /// Moves `<Application Support>/MazutLearning` into the iCloud container,
-    /// merging with whatever is already there (another device's library).
-    /// Returns false if the migration has to be postponed.
-    private static func migrateLocalLibrary(into cloudRoot: URL) -> Bool {
-        let fm = FileManager.default
-        let localIndex = localRoot.appendingPathComponent("folders.json")
-        guard fm.fileExists(atPath: localIndex.path) else { return true }   // nothing to migrate
-
-        guard let localData = try? Data(contentsOf: localIndex),
-              let localTree = try? JSONDecoder().decode(LearningFolder.self, from: localData)
-        else {
-            // Unreadable local index: leave it in place (load() never touches it
-            // once we're on iCloud) instead of risking anything.
-            return true
-        }
-
-        let cloudIndex = cloudRoot.appendingPathComponent("folders.json")
-        var merged: LearningFolder
-        if itemExists(cloudIndex) {
-            // Another device already uploaded a library: we must read it before
-            // writing ours, or we'd overwrite it.
-            guard waitUntilDownloaded(cloudIndex, timeout: 20, acceptStale: false),
-                  case .ok(let cloudTree) = readIndexFile(at: cloudIndex)
-            else { return false }
-            merged = cloudTree
-        } else {
-            merged = LearningFolder(id: rootID, name: "Learning")
-        }
-        merge(localTree, into: &merged)
-
-        // All or nothing. Media goes up as *copies*, so the local library stays
-        // whole until the very end: if any file or the index fails, this launch
-        // stays local with nothing missing and the next one retries. (Moving the
-        // originals left the local index pointing at files no longer there, and
-        // writing the cloud index after a failed file made every device wait
-        // for a file that never arrives.)
-        let localMedia = localRoot.appendingPathComponent("Media", isDirectory: true)
-        let cloudMedia = cloudRoot.appendingPathComponent("Media", isDirectory: true)
-        let staging = localRoot.appendingPathComponent("Migrating", isDirectory: true)
-        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
-        let files = (try? fm.contentsOfDirectory(at: localMedia, includingPropertiesForKeys: nil)) ?? []
-        for file in files {
-            let dest = cloudMedia.appendingPathComponent(file.lastPathComponent)
-            // UUID-named, so an existing item is this very file from an
-            // earlier, interrupted migration.
-            guard !itemExists(dest) else { continue }
-            let copy = staging.appendingPathComponent(file.lastPathComponent)
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: restoredKey), let container = container() {
             do {
-                try? fm.removeItem(at: copy)
-                try fm.copyItem(at: file, to: copy)
-                try fm.setUbiquitous(true, itemAt: copy, destinationURL: dest)
+                try LearningCloudSync.restoreAutomaticLibrary(
+                    from: container.appendingPathComponent("MazutLearning", isDirectory: true), to: root)
+                defaults.set(true, forKey: restoredKey)
             } catch {
-                log.error("Learning migration: couldn't copy \(file.lastPathComponent, privacy: .public) to iCloud: \(error.localizedDescription, privacy: .public)")
-                return false
+                Logger(subsystem: "com.tarmi.Mazut", category: "learning")
+                    .error("Learning restore failed: \(error.localizedDescription, privacy: .public)")
+                return
             }
         }
-
-        guard (try? writeIndexFile(merged, to: cloudIndex)) != nil else { return false }
-        // Everything is in iCloud now; only then does the local copy go.
-        for file in files { try? fm.removeItem(at: file) }
-        try? fm.removeItem(at: localIndex)
-        return true
+        state.withLock { $0.prepared = true }
     }
 
     // MARK: - Index (folders.json)
 
     enum LoadResult {
         case loaded(LearningFolder)
-        /// The index exists but can't be read right now (still downloading from
-        /// iCloud, or a transient read error). The caller must NOT let the user
+        /// The library can't be read right now (still coming back from iCloud,
+        /// or a transient read error). The caller must NOT let the user
         /// edit, or the next save() would replace the real library with a stub.
         case unavailable
     }
 
-    /// Read the folder tree. Call after `prepare()`. Runs on the I/O queue; when
-    /// the index lives in iCloud and isn't downloaded yet, waits briefly for it.
+    /// Read the folder tree, on the I/O queue.
     static func load() async -> LoadResult {
         await withCheckedContinuation { (cont: CheckedContinuation<LoadResult, Never>) in
             io.async { cont.resume(returning: loadOnIOQueue()) }
@@ -268,21 +208,15 @@ nonisolated enum LearningStore {
     }
 
     private static func loadOnIOQueue() -> LoadResult {
+        prepareOnIOQueue()
+        guard state.withLock({ $0.prepared }) else { return .unavailable }
         let empty = LearningFolder(id: rootID, name: "Learning")
         let url = indexURL
-        guard itemExists(url) else { return .loaded(empty) }
+        guard FileManager.default.fileExists(atPath: url.path) else { return .loaded(empty) }
 
-        // Not downloaded yet (fresh device / offline with no local copy). The
-        // sync watcher triggers another load() once the file arrives, so this
-        // only waits briefly: every second spent here holds up saves queued
-        // behind it. An older local copy is used straight away for the same
-        // reason — a newer one arriving is itself a change that reloads.
-        guard waitUntilDownloaded(url, timeout: 3, acceptStale: true) else { return .unavailable }
-
-        var tree: LearningFolder
         switch readIndexFile(at: url) {
-        case .ok(let t):
-            tree = t
+        case .ok(let tree):
+            return .loaded(tree)
         case .readFailed:
             return .unavailable
         case .decodeFailed:
@@ -294,12 +228,6 @@ nonisolated enum LearningStore {
             coordinate(writingAt: url, options: .forMoving) { try FileManager.default.moveItem(at: $0, to: backup) }
             return .loaded(empty)
         }
-
-        if resolveConflicts(at: url, into: &tree) {
-            try? writeIndexFile(tree, to: url)
-        }
-        requestThumbnailDownloads(in: tree)
-        return .loaded(tree)
     }
 
     /// Incremented (on the caller's thread) by every `save()`. A `load()` that
@@ -310,20 +238,18 @@ nonisolated enum LearningStore {
     static func save(_ root: LearningFolder) {
         state.withLock { $0.saveCount += 1 }
         guard let data = try? JSONEncoder().encode(root) else { return }
-        // URL resolved on the queue, so a save issued while prepare() is still
-        // running lands in the final (cloud) location, not the old local one.
         io.async {
             coordinate(writingAt: indexURL, options: .forReplacing) { try data.write(to: $0, options: .atomic) }
         }
     }
 
-    private enum IndexRead {
+    enum IndexRead {
         case ok(LearningFolder)
         case readFailed     // coordination or I/O error — may be transient
         case decodeFailed   // read fine, but not a valid index
     }
 
-    private static func readIndexFile(at url: URL) -> IndexRead {
+    static func readIndexFile(at url: URL) -> IndexRead {
         var data: Data?
         coordinate(readingAt: url) { data = try Data(contentsOf: $0) }
         guard let data else { return .readFailed }
@@ -331,32 +257,13 @@ nonisolated enum LearningStore {
         return .ok(tree)
     }
 
-    private static func writeIndexFile(_ tree: LearningFolder, to url: URL) throws {
+    static func writeIndexFile(_ tree: LearningFolder, to url: URL) throws {
         let data = try JSONEncoder().encode(tree)
         var writeError: Error?
         coordinate(writingAt: url, options: .forReplacing) {
             do { try data.write(to: $0, options: .atomic) } catch { writeError = error; throw error }
         }
         if let writeError { throw writeError }
-    }
-
-    /// iCloud keeps both copies when two devices edit `folders.json` before
-    /// syncing. Union-merge them (by id) so nothing added on either device is
-    /// lost; deletions win via the root's `deletedIDs` tombstones.
-    /// Returns true if `tree` changed.
-    private static func resolveConflicts(at url: URL, into tree: inout LearningFolder) -> Bool {
-        guard let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: url),
-              !conflicts.isEmpty
-        else { return false }
-        for version in conflicts {
-            if let data = try? Data(contentsOf: version.url),
-               let other = try? JSONDecoder().decode(LearningFolder.self, from: data) {
-                merge(other, into: &tree)
-            }
-            version.isResolved = true
-        }
-        try? NSFileVersion.removeOtherVersionsOfItem(at: url)
-        return true
     }
 
     /// Merges two whole trees (roots): adds every folder/item from `other` that
@@ -532,156 +439,20 @@ nonisolated enum LearningStore {
         for sub in folder.subfolders { deleteAllMedia(in: sub) }
     }
 
-    // MARK: - iCloud download state
-
-    enum MediaError: LocalizedError {
-        case missing
-        case stalled
-        var errorDescription: String? {
-            switch self {
-            case .missing: return "The file isn't available on this device or in iCloud."
-            case .stalled: return "Couldn't download the file from iCloud. Check your connection and open it again."
-            }
-        }
-    }
-
-    /// A download that hasn't grown in this long is not coming (offline,
-    /// iCloud throttled). Long enough for a slow connection to show progress.
-    private static let downloadStallTimeout: TimeInterval = 60
-
-    /// Make sure a media file is fully present locally, downloading it from
-    /// iCloud if needed. Returns immediately for local (non-iCloud) files.
-    /// Cancellable: stops waiting when the calling task is cancelled.
-    static func ensureDownloaded(_ url: URL) async throws {
-        var missingSince: Date?
-        // Progress is judged by the bytes on disk, not by elapsed time: a big
-        // video on a slow line may take minutes and still be fine.
-        var lastSize: Int64 = -1
-        var lastProgress = Date()
-        while true {
-            try Task.checkCancellation()
-            switch downloadState(of: url) {
-            case .ready, .stale:
-                // Media files are write-once (UUID-named), so an older local
-                // copy is the same file — no need to wait for iCloud.
-                return
-            case .failed(let error):
-                throw error
-            case .downloading:
-                missingSince = nil
-                let size = downloadedBytes(of: url)
-                if size != lastSize {
-                    lastSize = size
-                    lastProgress = Date()
-                } else if Date().timeIntervalSince(lastProgress) > downloadStallTimeout {
-                    throw MediaError.stalled
-                }
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-            case .missing:
-                // On a fresh device the index can arrive before the media's
-                // metadata does; give iCloud a while before giving up.
-                guard isUsingICloud else { throw MediaError.missing }
-                let since = missingSince ?? Date()
-                missingSince = since
-                if Date().timeIntervalSince(since) > 30 { throw MediaError.missing }
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-            }
-            try await Task.sleep(for: .milliseconds(400))
-        }
-    }
-
-    /// Bytes of `url` present locally so far (0 for a placeholder).
-    private static func downloadedBytes(of url: URL) -> Int64 {
-        var url = url
-        url.removeAllCachedResourceValues()
-        let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
-        return Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
-    }
-
-    private enum DownloadState {
-        case ready, stale, downloading, missing
-        case failed(Error)
-    }
-
-    private static func downloadState(of url: URL) -> DownloadState {
-        var url = url
-        url.removeAllCachedResourceValues()   // otherwise the status never changes between polls
-        let keys: Set<URLResourceKey> = [.isUbiquitousItemKey,
-                                         .ubiquitousItemDownloadingStatusKey,
-                                         .ubiquitousItemDownloadingErrorKey]
-        guard let values = try? url.resourceValues(forKeys: keys) else {
-            // Older OSes represent a not-yet-downloaded file as a hidden
-            // ".<name>.icloud" placeholder next to it.
-            return FileManager.default.fileExists(atPath: placeholderURL(for: url).path) ? .downloading : .missing
-        }
-        guard values.isUbiquitousItem == true else {
-            return FileManager.default.fileExists(atPath: url.path) ? .ready : .missing
-        }
-        if let error = values.ubiquitousItemDownloadingError { return .failed(error) }
-        switch values.ubiquitousItemDownloadingStatus {
-        case .current?: return .ready
-        // A local copy exists, but iCloud may have a newer one (e.g. offline).
-        case .downloaded?: return .stale
-        default: return .downloading
-        }
-    }
-
-    /// Blocking variant of `ensureDownloaded` for the I/O queue. Returns false
-    /// only when nothing readable is on disk. With `acceptStale` an older local
-    /// copy is good enough at once; without it (the migration, which must not
-    /// overwrite a newer library) it waits for the latest version and falls
-    /// back to the local copy only on timeout.
-    private static func waitUntilDownloaded(_ url: URL, timeout: TimeInterval, acceptStale: Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
-            switch downloadState(of: url) {
-            case .ready: return true
-            case .failed: return false
-            case .stale:
-                guard !acceptStale, Date() < deadline else { return true }
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-                Thread.sleep(forTimeInterval: 0.25)
-            case .downloading, .missing:
-                guard Date() < deadline else { return false }
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-                Thread.sleep(forTimeInterval: 0.25)
-            }
-        }
-    }
-
-    /// Thumbnails are tiny, so fetch them all eagerly once the index is known;
-    /// the sync watcher refreshes the list as they arrive.
-    private static func requestThumbnailDownloads(in folder: LearningFolder) {
-        guard isUsingICloud else { return }
-        for clip in folder.clips where clip.kind != .youtube {
-            try? FileManager.default.startDownloadingUbiquitousItem(at: thumbnailURL(for: clip))
-        }
-        for sub in folder.subfolders { requestThumbnailDownloads(in: sub) }
-    }
-
-    private static func itemExists(_ url: URL) -> Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: url.path) || fm.fileExists(atPath: placeholderURL(for: url).path)
-    }
-
-    private static func placeholderURL(for url: URL) -> URL {
-        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
-    }
-
     // MARK: - File coordination
 
     // Every access to files in the iCloud container goes through
     // NSFileCoordinator so it can't collide with the sync daemon. Harmless
     // (and cheap) for local files too.
 
-    private static func coordinate(readingAt url: URL, _ body: (URL) throws -> Void) {
+    static func coordinate(readingAt url: URL, _ body: (URL) throws -> Void) {
         var error: NSError?
         NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &error) { url in
             try? body(url)
         }
     }
 
-    private static func coordinate(writingAt url: URL, options: NSFileCoordinator.WritingOptions,
+    static func coordinate(writingAt url: URL, options: NSFileCoordinator.WritingOptions,
                                    _ body: (URL) throws -> Void) {
         var error: NSError?
         NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: options, error: &error) { url in
@@ -690,7 +461,7 @@ nonisolated enum LearningStore {
     }
 
     /// Coordinated write that propagates both coordination and body errors.
-    private static func coordinatedWrite(to url: URL, _ body: (URL) throws -> Void) throws {
+    static func coordinatedWrite(to url: URL, _ body: (URL) throws -> Void) throws {
         var coordinationError: NSError?
         var bodyError: Error?
         NSFileCoordinator(filePresenter: nil).coordinate(
@@ -702,75 +473,32 @@ nonisolated enum LearningStore {
     }
 }
 
-// MARK: - iCloud change watcher
+// MARK: - Sync state for the UI
 
-/// Watches the index and the thumbnails in the app's iCloud container.
-/// `indexRevision` bumps when folders.json changed (another device edited the
-/// library) and the Learning tab reloads on it; `revision` bumps on any watched
-/// change, and thumbnails read it so they redraw as they arrive. Media files
-/// are not watched: a downloading video reports progress dozens of times, and
-/// the player polls its own download (`LearningStore.ensureDownloaded`).
 @MainActor
 @Observable
 final class LearningSync {
+    /// The button is hidden until the sync has been tried on real devices.
+    static let isOffered = false
+
+    /// Bumps after a sync, so thumbnails that arrived are redrawn.
     private(set) var revision = 0
-    private(set) var indexRevision = 0
+    private(set) var isRunning = false
+    private(set) var done = 0
+    private(set) var total = 0
 
-    @ObservationIgnored private var query: NSMetadataQuery?
-    @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var pendingBump: Task<Void, Never>?
-    @ObservationIgnored private var pendingIndexChange = false
+    private static let lastSyncKey = "learningLastSync"
+    var lastSync: Date? { UserDefaults.standard.object(forKey: Self.lastSyncKey) as? Date }
 
-    /// Start watching (no-op when not on iCloud or already started). Call after `LearningStore.prepare()`.
-    func start() {
-        guard query == nil, LearningStore.isUsingICloud else { return }
-        let query = NSMetadataQuery()
-        // Files outside the container's Documents/ folder live in the data scope.
-        query.searchScopes = [NSMetadataQueryUbiquitousDataScope]
-        query.predicate = NSPredicate(format: "%K == %@ OR %K LIKE '*_thumb.jpg'",
-                                      NSMetadataItemFSNameKey, Self.indexName, NSMetadataItemFSNameKey)
-
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: .NSMetadataQueryDidFinishGathering,
-                                            object: query, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleBump(indexChanged: true) }
-        })
-        observers.append(center.addObserver(forName: .NSMetadataQueryDidUpdate,
-                                            object: query, queue: .main) { [weak self] note in
-            let indexChanged = Self.touchesIndex(note)
-            MainActor.assumeIsolated { self?.scheduleBump(indexChanged: indexChanged) }
-        })
-        self.query = query
-        query.start()
-    }
-
-    /// Downloads report progress in many small updates; coalesce them so the
-    /// index isn't re-read dozens of times per second.
-    private func scheduleBump(indexChanged: Bool) {
-        pendingIndexChange = pendingIndexChange || indexChanged
-        pendingBump?.cancel()
-        pendingBump = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let self else { return }
-            self.revision += 1
-            if self.pendingIndexChange {
-                self.pendingIndexChange = false
-                self.indexRevision += 1
-            }
+    func run() async throws -> LearningCloudSync.Summary {
+        isRunning = true
+        (done, total) = (0, 0)
+        defer { isRunning = false; revision += 1 }
+        let summary = try await LearningStore.sync { done, total in
+            Task { @MainActor in (self.done, self.total) = (done, total) }
         }
-    }
-
-    private static let indexName = "folders.json"
-
-    /// Whether an update notification includes folders.json.
-    nonisolated private static func touchesIndex(_ note: Notification) -> Bool {
-        let keys = [NSMetadataQueryUpdateAddedItemsKey, NSMetadataQueryUpdateChangedItemsKey,
-                    NSMetadataQueryUpdateRemovedItemsKey]
-        return keys.contains { key in
-            (note.userInfo?[key] as? [NSMetadataItem])?.contains {
-                $0.value(forAttribute: NSMetadataItemFSNameKey) as? String == indexName
-            } ?? false
-        }
+        UserDefaults.standard.set(Date(), forKey: Self.lastSyncKey)
+        return summary
     }
 }
 
