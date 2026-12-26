@@ -144,8 +144,11 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    devices; add it to the in-app privacy policy when turning it on): the button in the tab's header runs `LearningCloudSync` (iCloud Documents,
    container `iCloud.com.tarmi.Mazut`, folder `MazutLearningSync/`). The local library stays primary; the
    merge is a union by id where only `deletedIDs` removes, with titles/order taken from the side that
-   changed since `last-sync.json`. The container's `MazutLearning/` folder is a leftover of a one-day
-   automatic sync (2026-12-26); `restoreAutomaticLibrary` moves it back into the app once. Songs, notes,
+   changed since `last-sync.json`. Known problems to
+   fix before showing the button: an item added to a folder deleted elsewhere is lost, a save already in
+   flight (import, YouTube title) overwrites the merged index, a first sync publishes its index if the
+   cloud one isn't listed within 8 s, `writeIndexFile` swallows coordination errors, conflict versions are
+   dropped before the merged index is written, and downloads/copies don't survive suspension cleanly. Songs, notes,
    chord edits and playlists are **not** synced.
    This is the **only feature in the app that touches the network**: YouTube playback embeds the standard iframe player in a `WKWebView`
    (`YouTubePlayerView`) since there's no way to get a directly playable URL from a YouTube

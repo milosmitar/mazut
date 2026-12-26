@@ -150,56 +150,6 @@ nonisolated enum LearningCloudSync {
         return status
     }
 
-    // MARK: - Undoing the automatic sync
-
-    /// One build (2026-12-26) moved the whole library into `<container>/MazutLearning`
-    /// by itself. Bring it back into the app, and delete that folder only once
-    /// every file is verified here. Throws, changing nothing, if a file can't be read.
-    static func restoreAutomaticLibrary(from old: URL, to local: URL) throws {
-        let fm = FileManager.default
-        let oldIndex = old.appendingPathComponent(indexName)
-        guard itemExists(oldIndex) else { return }
-        guard waitUntilDownloaded(oldIndex, timeout: 20) else { throw SyncError.notDownloaded }
-        guard case .ok(var oldTree) = LearningStore.readIndexFile(at: oldIndex) else { throw SyncError.unreadableLibrary }
-        mergeConflicts(at: oldIndex, into: &oldTree)
-
-        let localMedia = local.appendingPathComponent("Media", isDirectory: true)
-        let oldMedia = old.appendingPathComponent("Media", isDirectory: true)
-        try fm.createDirectory(at: localMedia, withIntermediateDirectories: true)
-
-        var tree = oldTree
-        let localIndex = local.appendingPathComponent(indexName)
-        if fm.fileExists(atPath: localIndex.path) {
-            guard case .ok(let localTree) = LearningStore.readIndexFile(at: localIndex) else { throw SyncError.unreadableLibrary }
-            tree = localTree
-            LearningStore.merge(oldTree, into: &tree)
-        }
-
-        var isComplete = true
-        for clip in fileClips(in: tree) {
-            for name in fileNames(of: clip) {
-                let from = oldMedia.appendingPathComponent(name)
-                let to = localMedia.appendingPathComponent(name)
-                guard itemExists(from) else {
-                    if !name.hasSuffix("_thumb.jpg"), !fm.fileExists(atPath: to.path) { isComplete = false }
-                    continue
-                }
-                guard waitUntilDownloaded(from, timeout: 60) else { throw SyncError.notDownloaded }
-                if !fm.fileExists(atPath: to.path) { try copy(from, to: to) }
-                guard let a = size(of: from), a == size(of: to) else { throw SyncError.notDownloaded }
-            }
-        }
-        try LearningStore.writeIndexFile(tree, to: localIndex)
-        guard case .ok(let check) = LearningStore.readIndexFile(at: localIndex), check == tree else {
-            throw SyncError.unreadableLibrary
-        }
-        guard isComplete else {
-            log.error("Learning restore: some files are nowhere to be found; keeping the iCloud folder")
-            return
-        }
-        LearningStore.coordinate(writingAt: old, options: .forDeleting) { try fm.removeItem(at: $0) }
-    }
-
     // MARK: - Helpers
 
     private static func fileClips(in folder: LearningFolder) -> [LearningClip] {
