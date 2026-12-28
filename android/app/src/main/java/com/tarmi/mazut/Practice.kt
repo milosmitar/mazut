@@ -37,14 +37,11 @@ data class PracticeSettings(
 }
 
 object PracticeStore {
-    private const val TAG = "MazutPractice"
     private const val FILE = "practice.json"
 
     fun load(dir: File): PracticeSettings {
-        val f = File(dir, FILE)
-        if (!f.isFile) return PracticeSettings()
-        return runCatching {
-            val o = JSONObject(f.readText())
+        return UserFile.read(File(dir, FILE)) { raw ->
+            val o = JSONObject(raw)
             PracticeSettings(
                 rate = o.optDoubleOrNull("rate")?.toFloat(),
                 detectedBPM = o.optDoubleOrNull("detectedBPM"),
@@ -58,10 +55,7 @@ object PracticeStore {
                     )
                 },
             )
-        }.getOrElse {
-            Log.w(TAG, "practice.json se ne čita: ${it.message}")
-            PracticeSettings()
-        }
+        } ?: PracticeSettings()
     }
 
     /**
@@ -71,7 +65,7 @@ object PracticeStore {
     fun save(dir: File, s: PracticeSettings) {
         if (!dir.isDirectory) return
         val f = File(dir, FILE)
-        if (s.isEmpty) { f.delete(); return }
+        if (s.isEmpty) { UserFile.remove(f); return }
         val o = JSONObject()
         s.rate?.let { o.put("rate", it.toDouble()) }
         s.detectedBPM?.let { o.put("detectedBPM", it) }
@@ -84,11 +78,7 @@ object PracticeStore {
                 l.enabled?.let { put("enabled", it) }
             })
         }
-        runCatching {
-            val tmp = File(dir, "$FILE.tmp")
-            tmp.writeText(o.toString())
-            if (!tmp.renameTo(f)) { f.writeText(o.toString()); tmp.delete() }
-        }.onFailure { Log.w(TAG, "practice.json se ne upisuje: ${it.message}") }
+        UserFile.write(f, o.toString())
     }
 
     private fun JSONObject.optDoubleOrNull(key: String): Double? =

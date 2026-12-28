@@ -330,8 +330,21 @@ state so a destroyed/recreated Activity (rotation, memory pressure) neither lose
 nor starts a second run. This is the Android counterpart of the iOS `UIBackgroundModes`
 entry.
 
+Two flavors, like the two iOS schemes: **dev** (default; "Download songs" link, icon with a TEST band)
+and **prod** (neither; the only one that may go to Play). They differ only in `src/dev` and `src/prod`
+(`DOWNLOAD_SONGS`, `ic_launcher_art.png`), so the link's address and label aren't in the prod package at
+all. Same `applicationId`: one replaces the other and keeps the library. `./run.sh` builds dev,
+`./run.sh --prod` prod. There is no per-branch difference on Android. Release is still signed with the
+**debug key**: make a real upload key before the first Play upload (phones with a debug-signed install
+will then have to uninstall, losing their library).
+
+**Updates must not lose user data** — same rules as iOS (see "Updates must not lose user data"), same
+`UserFile` / `UpdateBackup` / `StemCache.discardSeparation`. `UpdateCheckTest` (JVM,
+`./gradlew :app:testDevDebugUnitTest`) is the Android side of `tools/update_check` and reads the same
+fixtures; run it before every upload.
+
 The dev harness runs a whole separation from `adb`, with no screen interaction. **All adb
-switches work only in a debuggable build** (`./gradlew :app:installDebug`; `MainActivity`
+switches work only in a debuggable build** (`./gradlew :app:installDevDebug`; `MainActivity`
 checks `FLAG_DEBUGGABLE`): the activity is exported, so in release any installed app could
 otherwise wipe a song's cache (`fresh`) and start a 5-minute separation. Debug is not slower
 here (see below). `adb install -r` kills the running app — check that nobody is separating
@@ -450,7 +463,7 @@ switched on; near an edge = move A/B; inside = move all; tap inside = on/off), d
 as a local draft and committed once on release via `setLoopRegion`.
 
 **Gestures are verified by an instrumented test**, `app/src/androidTest/…/SongTimelineTest`
-(`./gradlew :app:connectedDebugAndroidTest`): `input swipe/tap` is refused on HyperOS
+(`./gradlew :app:connectedDevDebugAndroidTest`): `input swipe/tap` is refused on HyperOS
 like `input keyevent`, but a test may touch its own app. Running it installs the
 **debug** build over the release one; `adb install -r` the release APK afterwards.
 Without `android.injected.androidTest.leaveApksInstalledAfterRun=true` (in

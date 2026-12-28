@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tarmi.mazut.CachedSong
+import com.tarmi.mazut.DOWNLOAD_SONGS
 import com.tarmi.mazut.LibrarySort
 import com.tarmi.mazut.R
 
@@ -320,13 +321,15 @@ private fun AddNewButton(onPick: () -> Unit, onDownload: () -> Unit, modifier: M
                 },
                 onClick = { open = false; onPick() },
             )
-            DropdownMenuItem(
-                text = { Text("Download songs") },
-                leadingIcon = {
-                    Icon(painterResource(R.drawable.ic_globe), null, Modifier.size(20.dp))
-                },
-                onClick = { open = false; onDownload() },
-            )
+            DOWNLOAD_SONGS?.let { link ->
+                DropdownMenuItem(
+                    text = { Text(link.label) },
+                    leadingIcon = {
+                        Icon(painterResource(R.drawable.ic_globe), null, Modifier.size(20.dp))
+                    },
+                    onClick = { open = false; onDownload() },
+                )
+            }
         }
     }
 }
@@ -361,10 +364,12 @@ private fun EmptyState(onPick: () -> Unit, onDownload: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Text("Separate a song", fontWeight = FontWeight.SemiBold, color = Color.White)
         }
-        TextButton(onClick = onDownload) {
-            Icon(painterResource(R.drawable.ic_globe), null, Modifier.size(16.dp), tint = MazutSecondary)
-            Spacer(Modifier.width(6.dp))
-            Text("Download songs", color = MazutSecondary, fontSize = 15.sp)
+        DOWNLOAD_SONGS?.let { link ->
+            TextButton(onClick = onDownload) {
+                Icon(painterResource(R.drawable.ic_globe), null, Modifier.size(16.dp), tint = MazutSecondary)
+                Spacer(Modifier.width(6.dp))
+                Text(link.label, color = MazutSecondary, fontSize = 15.sp)
+            }
         }
         MusicCreditsButton()
     }

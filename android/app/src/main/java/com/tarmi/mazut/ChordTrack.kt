@@ -178,15 +178,13 @@ object ChordStore {
         runCatching { File(dir, FILE).writeText(track.toJson().toString()) }
     }
 
-    fun loadEdits(dir: File): List<ChordTrack.Segment> = runCatching {
-        val arr = JSONArray(File(dir, EDITS).readText())
-        (0 until arr.length()).map { ChordTrack.segmentFromJson(arr.getJSONObject(it)) }
-    }.getOrDefault(emptyList())
+    fun loadEdits(dir: File): List<ChordTrack.Segment> =
+        UserFile.readList(File(dir, EDITS)) { ChordTrack.segmentFromJson(it) }
 
     fun saveEdits(dir: File, edits: List<ChordTrack.Segment>) {
         if (!dir.isDirectory) return
         val f = File(dir, EDITS)
-        if (edits.isEmpty()) { f.delete(); return }
-        runCatching { f.writeText(JSONArray().apply { edits.forEach { put(it.toJson()) } }.toString()) }
+        if (edits.isEmpty()) { UserFile.remove(f); return }
+        UserFile.write(f, JSONArray().apply { edits.forEach { put(it.toJson()) } }.toString())
     }
 }

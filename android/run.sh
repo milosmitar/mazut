@@ -2,11 +2,20 @@
 # run.sh — izgradi, instaliraj i pokreni Mazut na telefonu, pa prati log.
 #
 #   ./run.sh              # build + install + pokreni + prati log
+#   ./run.sh --prod       # isto, ali prod verzija (bez linka za preuzimanje, obična ikonica)
 #   ./run.sh --build-only
 #   MAZUT_ONNX=.../x.onnx ./run.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG=com.tarmi.mazut
+FLAVOR=dev; BUILD_ONLY=
+for a in "$@"; do
+  case "$a" in
+    --prod) FLAVOR=prod ;;
+    --build-only) BUILD_ONLY=1 ;;
+    *) echo "Nepoznat argument: $a"; exit 1 ;;
+  esac
+done
 MODEL="${MAZUT_ONNX:-$HERE/../conversion/HTDemucs6sCore.onnx}"
 
 # Android Studio nosi JBR 25, koji Kotlin DSL u Gradle 8.14 ne ume da parsira
@@ -27,11 +36,11 @@ if [ ! -f "$HERE/core/third_party/onnxruntime/include/onnxruntime_cxx_api.h" ]; 
 fi
 
 echo "→ build"
-(cd "$HERE" && ./gradlew :app:assembleRelease)
-APK="$HERE/app/build/outputs/apk/release/app-release.apk"
+(cd "$HERE" && ./gradlew ":app:assemble$([ $FLAVOR = prod ] && echo Prod || echo Dev)Release")
+APK="$HERE/app/build/outputs/apk/$FLAVOR/release/app-$FLAVOR-release.apk"
 [ -f "$APK" ] || { echo "Nema APK-a na $APK"; exit 1; }
 echo "APK: $(( $(stat -f%z "$APK") / 1024 / 1024 )) MB"
-[ "${1:-}" = "--build-only" ] && exit 0
+[ -n "$BUILD_ONLY" ] && exit 0
 
 if [ -z "${ANDROID_SERIAL:-}" ]; then
   phones=$(adb devices | awk '/\tdevice$/ {print $1}' | grep -v '^emulator-' || true)

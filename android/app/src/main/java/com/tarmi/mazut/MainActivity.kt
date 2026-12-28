@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        UpdateBackup.runIfNeeded(this)   // pre svakog čitanja
         // Samo kad ništa ne radi: živa radna nit će sama javiti kako se završilo.
         if (SeparationBus.state is SeparationBus.State.Idle) StoppedNotice.read(this)?.let {
             SeparationBus.publish(SeparationBus.State.Finished(0, listOf(it)))
@@ -120,7 +121,7 @@ class MainActivity : ComponentActivity() {
                     onSeparate = { uris -> SeparationService.start(this, uris = uris) },
                     onDownload = {
                         runCatching {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOAD_URL)))
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOAD_SONGS?.url)))
                         }
                     },
                     playerFor = { files -> PlayerHolder.forFiles(files) },
@@ -297,7 +298,6 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         /** Isti izvor pesama kao na iOS-u (`ContentView.downloadURL`). */
-        const val DOWNLOAD_URL = "https://st-tancpol.ru/music"
         /** Isti ključ kao iOS `@AppStorage("hasSeenIntro")`. */
         const val SEEN_INTRO_KEY = "hasSeenIntro"
     }

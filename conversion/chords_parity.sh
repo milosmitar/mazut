@@ -33,5 +33,5 @@ swiftc -O -o "$TMP/chords_app" "$TMP/stub.swift" \
 "$TMP/chords_app" "$DIR" "$PREFIX" > "$TMP/ios.json"
 echo "iOS: $(wc -c < "$TMP/ios.json") B akorda u $TMP/ios.json"
 cd "$ROOT/android"
-./gradlew -q :app:testDebugUnitTest --tests com.tarmi.mazut.ChordDetectorParityTest --rerun-tasks \
+./gradlew -q :app:testDevDebugUnitTest --tests com.tarmi.mazut.ChordDetectorParityTest --rerun-tasks \
   -PchordsStems="$DIR" -PchordsPrefix="$PREFIX" -PchordsExpected="$TMP/ios.json"

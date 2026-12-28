@@ -1,7 +1,6 @@
 package com.tarmi.mazut
 
 import android.content.Context
-import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -27,34 +26,26 @@ data class Playlist(
 /** `<filesDir>/playlists.json` — iOS čuva isti fajl pored keša stemova. */
 object PlaylistStore {
 
-    private const val TAG = "MazutPlaylists"
     private const val FILE = "playlists.json"
 
     /** Ponuđene pauze između pesama (iOS `PlaylistDetailView.delayOptions`). */
     val DELAY_OPTIONS = listOf(0, 1, 2, 5, 10)
 
-    fun load(context: Context): List<Playlist> {
-        val f = File(context.filesDir, FILE)
-        if (!f.isFile) return emptyList()
-        return runCatching {
-            val arr = JSONArray(f.readText())
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                val ids = o.optJSONArray("songIDs") ?: JSONArray()
-                Playlist(
-                    id = o.getString("id"),
-                    name = o.optString("name", "Playlist"),
-                    songIds = (0 until ids.length()).map { ids.getString(it) },
-                    delaySeconds = o.optInt("delaySeconds", 0),
-                )
-            }
-        }.getOrElse {
-            Log.w(TAG, "playlists.json se ne čita: ${it.message}")
-            emptyList()
-        }
+    fun load(context: Context) = load(File(context.filesDir, FILE))
+
+    fun save(context: Context, playlists: List<Playlist>) = save(File(context.filesDir, FILE), playlists)
+
+    internal fun load(file: File): List<Playlist> = UserFile.readList(file) { o ->
+        val ids = o.optJSONArray("songIDs") ?: JSONArray()
+        Playlist(
+            id = o.getString("id"),
+            name = o.optString("name", "Playlist"),
+            songIds = (0 until ids.length()).map { ids.getString(it) },
+            delaySeconds = o.optInt("delaySeconds", 0),
+        )
     }
 
-    fun save(context: Context, playlists: List<Playlist>) {
+    internal fun save(file: File, playlists: List<Playlist>) {
         val arr = JSONArray()
         for (p in playlists) {
             arr.put(
@@ -65,16 +56,7 @@ object PlaylistStore {
                     .put("delaySeconds", p.delaySeconds)
             )
         }
-        // Upis preko privremenog fajla: prekinut upis ne sme da obriše sve plejliste.
-        val f = File(context.filesDir, FILE)
-        val tmp = File(context.filesDir, "$FILE.tmp")
-        runCatching {
-            tmp.writeText(arr.toString())
-            if (!tmp.renameTo(f)) {
-                f.writeText(arr.toString())
-                tmp.delete()
-            }
-        }.onFailure { Log.w(TAG, "playlists.json se ne upisuje: ${it.message}") }
+        UserFile.write(file, arr.toString())
     }
 
     fun newPlaylist(name: String): Playlist =
