@@ -40,7 +40,16 @@ android {
     // Demo pesme (već razdvojene) su isti fajlovi kao u iOS aplikaciji.
     sourceSets["main"].assets.srcDir("../../Mazut/Demo")
 
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
+
+    // Kao dve šeme na iOS-u: dev ima „Download songs“ i ikonicu sa TEST trakom i
+    // nikad ne ide na Play; prod ide na Play. Isti applicationId, pa jedna
+    // zamenjuje drugu i vide istu biblioteku. Razlike su samo u src/dev i src/prod.
+    flavorDimensions += "channel"
+    productFlavors {
+        create("dev") { dimension = "channel"; isDefault = true }
+        create("prod") { dimension = "channel" }
+    }
 
     buildTypes {
         release {

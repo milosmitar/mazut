@@ -96,7 +96,7 @@ class StemCache(private val context: Context) {
         val dir = dirFor(hash)
         // Nepotpun keš (prekinuto razdvajanje) se briše — polovičan .m4a je gori
         // od nikakvog, jer MediaMuxer bez stop() ne upiše moov atom.
-        if (dir.exists() && !isComplete(hash)) dir.deleteRecursively()
+        if (dir.exists() && !isComplete(hash)) discard(dir)
         dir.mkdirs()
         return dir
     }
@@ -113,11 +113,33 @@ class StemCache(private val context: Context) {
             fill(staging)
             File(staging, marker(hash, "m4a").name).createNewFile()
             val dest = dirFor(hash)
+            userFiles(dest).forEach { it.copyTo(File(staging, it.name), overwrite = true) }
             dest.deleteRecursively()   // ostaci nedovršenog razdvajanja
             rootDir()
             check(staging.renameTo(dest)) { "can't move $staging to $dest" }
         } finally {
             staging.deleteRecursively()
+        }
+    }
+
+    /** Neuspelo ili prekinuto razdvajanje; `clear` je samo za brisanje pesme. */
+    fun discardSeparation(hash: String) = discard(dirFor(hash))
+
+    companion object {
+        /** Ono što je korisnik napravio za pesmu, za razliku od onoga što aplikacija ume ponovo. */
+        internal fun userFiles(dir: File): List<File> = dir.listFiles { f ->
+            listOf("notes", "chord-edits", "practice").any { f.name.startsWith(it) }
+        }?.toList().orEmpty()
+
+        /**
+         * Obično ceo folder, ali ako je pesma već bila tu (stemovi nepotpuni) i
+         * ima beleške, petlju ili ispravke, one ostaju za sledeće razdvajanje.
+         */
+        internal fun discard(dir: File) {
+            val keep = userFiles(dir).toSet()
+            if (keep.isEmpty()) { dir.deleteRecursively(); return }
+            dir.listFiles()?.filter { it !in keep && it.name != "meta.json" && it.name != "cover.jpg" }
+                ?.forEach { it.deleteRecursively() }
         }
     }
 

@@ -2,7 +2,6 @@ package com.tarmi.mazut
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -45,37 +44,24 @@ data class LearningFolder(
  */
 object LearningStore {
 
-    private const val TAG = "MazutLearning"
     const val ROOT_ID = "root"
 
     private fun file(context: Context) = File(File(context.filesDir, "MazutLearning"), "folders.json")
 
     fun emptyRoot() = LearningFolder(ROOT_ID, "Learning")
 
-    fun load(context: Context): LearningFolder {
-        val f = file(context)
-        if (!f.isFile) return emptyRoot()
-        return runCatching { readFolder(JSONObject(f.readText())) }.getOrElse {
-            // Kao iOS: nečitljiv indeks se skloni u stranu, ne briše se.
-            Log.w(TAG, "folders.json se ne čita (${it.message}), sklanjam ga")
-            f.renameTo(File(f.parentFile, "folders.corrupt-${System.currentTimeMillis()}.json"))
-            emptyRoot()
-        }
-    }
+    fun load(context: Context) = load(file(context))
 
-    fun save(context: Context, root: LearningFolder) {
-        val f = file(context)
+    fun save(context: Context, root: LearningFolder) = save(file(context), root)
+
+    internal fun load(f: File): LearningFolder =
+        UserFile.read(f) { raw ->
+            readFolder(JSONObject(raw)) { UserFile.keepAside(f, raw) }
+        } ?: emptyRoot()
+
+    internal fun save(f: File, root: LearningFolder) {
         f.parentFile?.mkdirs()
-        val text = writeFolder(root).toString()
-        // Upis preko privremenog fajla: prekinut upis ne sme da obriše biblioteku.
-        val tmp = File(f.parentFile, "folders.json.tmp")
-        runCatching {
-            tmp.writeText(text)
-            if (!tmp.renameTo(f)) {
-                f.writeText(text)
-                tmp.delete()
-            }
-        }.onFailure { Log.w(TAG, "folders.json se ne upisuje: ${it.message}") }
+        UserFile.write(f, writeFolder(root).toString())
     }
 
     fun newId(): String = UUID.randomUUID().toString().uppercase()
@@ -109,15 +95,18 @@ object LearningStore {
     /** Sekunde između 1970-01-01 i 2001-01-01 (Swift `timeIntervalSinceReferenceDate`). */
     private const val SWIFT_EPOCH_OFFSET = 978_307_200.0
 
-    private fun readFolder(o: JSONObject): LearningFolder {
+    /** `onLost`: stavka koju ova verzija ne razume je preskočena. */
+    private fun readFolder(o: JSONObject, onLost: () -> Unit): LearningFolder {
         val subs = o.optJSONArray("subfolders") ?: JSONArray()
         val clips = o.optJSONArray("clips") ?: JSONArray()
         val deleted = o.optJSONArray("deletedIDs") ?: JSONArray()
         return LearningFolder(
             id = o.getString("id"),
             name = o.optString("name", "Folder"),
-            subfolders = (0 until subs.length()).map { readFolder(subs.getJSONObject(it)) },
-            clips = (0 until clips.length()).mapNotNull { readClip(clips.getJSONObject(it)) },
+            subfolders = (0 until subs.length()).map { readFolder(subs.getJSONObject(it), onLost) },
+            clips = (0 until clips.length()).mapNotNull { i ->
+                runCatching { readClip(clips.getJSONObject(i)) }.getOrNull().also { if (it == null) onLost() }
+            },
             deletedIds = (0 until deleted.length()).map { deleted.getString(it) }.toSet(),
         )
     }

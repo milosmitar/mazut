@@ -212,10 +212,8 @@ object SongLibrary {
 
     // ---- meta.json ----
 
-    private fun readMeta(dir: File): JSONObject = synchronized(lock) {
-        val f = File(dir, META)
-        if (!f.isFile) return JSONObject()
-        return runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
+    internal fun readMeta(dir: File): JSONObject = synchronized(lock) {
+        UserFile.read(File(dir, META)) { JSONObject(it) } ?: JSONObject()
     }
 
     /**
@@ -223,13 +221,10 @@ object SongLibrary {
      * izvođač koji je pročitan iz oznaka ne izgubi kad se pesma ponovo
      * razdvoji.
      */
-    private fun writeMeta(dir: File, change: (JSONObject) -> Unit) = synchronized(lock) {
-        val f = File(dir, META)
-        val meta = if (f.isFile) runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
-        else JSONObject()
+    internal fun writeMeta(dir: File, change: (JSONObject) -> Unit) = synchronized(lock) {
+        val meta = readMeta(dir)
         change(meta)
-        runCatching { f.writeText(meta.toString()) }
-            .onFailure { Log.w(TAG, "meta.json se ne upisuje: ${it.message}") }
+        UserFile.write(File(dir, META), meta.toString())
     }
 
     // ---- pomoćno ----

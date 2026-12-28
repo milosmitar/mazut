@@ -16,6 +16,7 @@
          bez READ_EXTERNAL_STORAGE), a model se cita iz privatnog foldera app-a. -->
     <application
         android:label="Mazut"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:supportsRtl="true"
         android:theme="@style/Theme.Mazut">

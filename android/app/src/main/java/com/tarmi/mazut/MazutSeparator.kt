@@ -164,7 +164,7 @@ class MazutSeparator(private val context: Context) {
                     // toga (ispod), da ih radne niti ne bi ponovo napravile.
                     if (!cancelled) {
                         if (error != null) {
-                            cache.clear(hash)
+                            cache.discardSeparation(hash)
                             return Result.Failed(writerError ?: error)
                         }
                         // finish() pre provere: dok se dužine ne upišu (moov atom
@@ -184,7 +184,7 @@ class MazutSeparator(private val context: Context) {
                             else -> null
                         }
                         if (afterFinish != null) {
-                            cache.clear(hash)
+                            cache.discardSeparation(hash)
                             return Result.Failed(afterFinish)
                         }
                     }
@@ -197,13 +197,13 @@ class MazutSeparator(private val context: Context) {
             // piše „Cancelling…" — zato se poštuje do poslednjeg trenutka pre
             // nego što keš postane potpun.
             if (cancelled || isCancelled()) {
-                cache.clear(hash)
+                cache.discardSeparation(hash)
                 Log.i(TAG, "prekinuto posle ${(System.currentTimeMillis() - started) / 1000} s")
                 return Result.Cancelled
             }
 
             if (files.any { it.length() == 0L }) {
-                cache.clear(hash)
+                cache.discardSeparation(hash)
                 return Result.Failed("separation finished but the files are incomplete")
             }
             // Tek sad je keš potpun — vidi `StemCache.isComplete`.
