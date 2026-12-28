@@ -155,20 +155,17 @@ nonisolated enum ChordStore {
     private static let editsFileName = "chord-edits.json"
 
     static func loadEdits(songID: String) -> [ChordTrack.Segment] {
-        guard let dir = StemCache.existingDirectory(for: songID),
-              let data = try? Data(contentsOf: dir.appendingPathComponent(editsFileName)),
-              let edits = try? JSONDecoder().decode([ChordTrack.Segment].self, from: data)
-        else { return [] }
-        return edits
+        guard let dir = StemCache.existingDirectory(for: songID) else { return [] }
+        return UserFile.readList(of: ChordTrack.Segment.self, from: dir.appendingPathComponent(editsFileName))
     }
 
     static func saveEdits(_ edits: [ChordTrack.Segment], songID: String) {
         guard let dir = StemCache.existingDirectory(for: songID) else { return }
         let url = dir.appendingPathComponent(editsFileName)
         if edits.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-        } else if let data = try? JSONEncoder().encode(edits) {
-            try? data.write(to: url)
+            UserFile.remove(url)
+        } else {
+            UserFile.write(edits, to: url)
         }
     }
 

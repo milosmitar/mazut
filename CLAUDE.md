@@ -192,6 +192,24 @@ order:   drums, bass, other, vocals, guitar, piano   (== DemucsSeparator.modelOr
    Music Credits, Android "Demo song credits" under the list). Stems must be 44.1 kHz stereo:
    `afconvert` silently drops to 24 kHz at low bit rates.
 
+### Updates must not lose user data
+The app is out with testers: whatever a released build saved, every later build must read. iOS keeps the
+container across updates, so only our code can lose it.
+- **Run `tools/update_check/run.sh` before every upload** (add the path of a container backup to check real
+  data too). It loads and re-saves files of earlier builds with the app's own stores and fails if anything
+  is dropped. When a build that changed a stored format is uploaded, add its files as
+  `fixtures/<version>-<build>/`; never edit or delete an existing fixture to make the check pass.
+- New stored fields are optional; never rename or repurpose a key, an enum raw value (`StemKind`,
+  `TabTechnique`, …), a `ClipSource` case, a file or folder name, or a UserDefaults key. A new `StemKind`
+  case would make `StemCache.stems(for:)` reject every existing song.
+- User JSON goes through `UserFile`: an unreadable file is copied to `<name>-unreadable-<hash>.json` before
+  it can be overwritten, and writes are atomic. `SongNoteStore` and `LearningStore` have their own version.
+- `UpdateBackup` copies all user JSON to `MazutBackups/` on the first launch of each new build (last 10
+  kept). It runs first in `MazutApp.init`; keep it ahead of anything that reads or migrates data.
+- Throw away a separation with `StemCache.discardSeparation`, not `delete`: it keeps notes, loops and
+  chord corrections. `delete` is only for the user deleting a song.
+- Never change the bundle ID or the team: that is a different app to iOS, with an empty library.
+
 ### Known traps (do not regress)
 - **Timing check over the speaker — what already failed, measured on a device** (details in
   the `TimingCoach.swift` header and on `ClickCanceller`): notch filters on the click; a

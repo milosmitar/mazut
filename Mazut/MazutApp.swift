@@ -13,6 +13,7 @@ struct MazutApp: App {
     @AppStorage("hasSeenIntro") private var hasSeenIntro = false
 
     init() {
+        UpdateBackup.runIfNeeded()   // before any store is read
         ForegroundGate.shared.start()
     }
 
