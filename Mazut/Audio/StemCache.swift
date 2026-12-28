@@ -106,8 +106,30 @@ nonisolated enum StemCache {
         let fm = FileManager.default
         let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for dir in dirs where fm.fileExists(atPath: unfinishedMarker(dir).path) {
-            try? fm.removeItem(at: dir)
+            discardSeparation(key: dir.lastPathComponent)
         }
+    }
+
+    /// What the user made for a song, as opposed to what the app can produce again.
+    private static func userFiles(in dir: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { url in
+                ["notes", "chord-edits", "practice"].contains { url.lastPathComponent.hasPrefix($0) }
+            }
+    }
+
+    /// Throw away an unfinished separation. Normally the whole folder, but if the
+    /// song was here before (its stems missing or no longer accepted) and has
+    /// notes, loops or corrections, those stay for when it is separated again.
+    static func discardSeparation(key: String) {
+        guard let dir = existingDirectory(for: key) else { return }
+        guard !userFiles(in: dir).isEmpty else { return delete(key: key) }
+        for kind in StemKind.allCases {
+            for ext in [stemExtension, "wav"] {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(kind.rawValue).\(ext)"))
+            }
+        }
+        try? FileManager.default.removeItem(at: unfinishedMarker(dir))
     }
 
     /// Map of stems if all 6 files are present, otherwise nil (cache miss).
@@ -206,12 +228,23 @@ nonisolated enum StemCache {
         metaLock.lock()
         defer { metaLock.unlock() }
         let url = directory(for: key).appendingPathComponent("meta.json")
-        var meta = (try? Data(contentsOf: url))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        guard UserFile.canReplace(url) else { return }
+        var all = readMeta(url)
+        var meta = all.compactMapValues { $0 as? String }
+        let before = meta
         change(&meta)
-        if let data = try? JSONSerialization.data(withJSONObject: meta) {
-            try? data.write(to: url)
+        for key in before.keys where meta[key] == nil { all[key] = nil }
+        all.merge(meta) { $1 }   // values of other types (another version's) stay
+        if let data = try? JSONSerialization.data(withJSONObject: all) {
+            try? data.write(to: url, options: .atomic)
         }
+    }
+
+    private static func readMeta(_ url: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        if let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return meta }
+        UserFile.keepAside(data, of: url)
+        return [:]
     }
 
     /// Write metadata (name + date) alongside the cached stems. Merged into an
@@ -238,6 +271,9 @@ nonisolated enum StemCache {
         try JSONSerialization.data(withJSONObject: meta)
             .write(to: staging.appendingPathComponent("meta.json"))
         let dest = root.appendingPathComponent(key, isDirectory: true)
+        for file in userFiles(in: dest) {
+            try fm.copyItem(at: file, to: staging.appendingPathComponent(file.lastPathComponent))
+        }
         try? fm.removeItem(at: dest)   // leftovers of an unfinished separation
         try fm.moveItem(at: staging, to: dest)
     }
@@ -257,14 +293,9 @@ nonisolated enum StemCache {
 
             var name = key
             var date = Date.distantPast
-            var meta: [String: String] = [:]
-            let metaURL = dir.appendingPathComponent("meta.json")
-            if let data = try? Data(contentsOf: metaURL),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-                meta = json
-                name = meta["name"] ?? name
-                if let d = meta["date"], let parsed = iso.date(from: d) { date = parsed }
-            }
+            let meta = readMeta(dir.appendingPathComponent("meta.json")).compactMapValues { $0 as? String }
+            name = meta["name"] ?? name
+            if let d = meta["date"], let parsed = iso.date(from: d) { date = parsed }
             // Duration is computed once and cached in meta.json (reading audio is slow).
             var duration = meta["duration"].flatMap(TimeInterval.init) ?? 0
             if duration == 0, let any = stems[.vocals] ?? stems.values.first {

@@ -97,7 +97,7 @@ nonisolated final class DemucsSeparator {
         // Cancelled or failed part-way: all six files already exist, so the cache
         // would take the cut-off stems for a finished song.
         var finished = false
-        defer { if !finished { StemCache.delete(key: key) } }
+        defer { if !finished { StemCache.discardSeparation(key: key) } }
         // The same for a run the system kills (more likely now that it can sit
         // paused in the background): the marker says the files aren't finished.
         try StemCache.markUnfinished(key: key)

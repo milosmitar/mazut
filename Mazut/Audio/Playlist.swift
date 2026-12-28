@@ -31,15 +31,10 @@ nonisolated enum PlaylistStore {
     }
 
     static func load() -> [Playlist] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let lists = try? JSONDecoder().decode([Playlist].self, from: data)
-        else { return [] }
-        return lists
+        UserFile.readList(of: Playlist.self, from: fileURL)
     }
 
     static func save(_ playlists: [Playlist]) {
-        if let data = try? JSONEncoder().encode(playlists) {
-            try? data.write(to: fileURL)
-        }
+        UserFile.write(playlists, to: fileURL)
     }
 }

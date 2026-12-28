@@ -1,0 +1,190 @@
+[
+ {
+  "id": "00000000-0000-4000-8000-000000000001",
+  "start": 10.5,
+  "end": 20.25,
+  "instrument": "guitar",
+  "text": "Rif, šesti prag",
+  "steps": [
+   {
+    "frets": [
+     {
+      "string": 0,
+      "fret": 0,
+      "techniques": [
+       "slide"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 1,
+      "fret": 1,
+      "techniques": [
+       "legato"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 2,
+      "fret": 2,
+      "techniques": [
+       "vibrato"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 3,
+      "fret": 3,
+      "techniques": [
+       "bendHalf"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 4,
+      "fret": 4,
+      "techniques": [
+       "bendFull"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 5,
+      "fret": 5,
+      "techniques": [
+       "bendRelease"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 0,
+      "fret": 6,
+      "techniques": [
+       "slideOut"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 1,
+      "fret": 7,
+      "techniques": [
+       "palmMute"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 2,
+      "fret": 8,
+      "techniques": [
+       "dead"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 3,
+      "fret": 9,
+      "techniques": [
+       "harmonic"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 4,
+      "fret": 10,
+      "techniques": [
+       "tap"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 5,
+      "fret": 11,
+      "techniques": [
+       "letRing"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 0,
+      "fret": 12,
+      "techniques": [
+       "trill"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": [
+     {
+      "string": 1,
+      "fret": 13,
+      "techniques": [
+       "tremolo"
+      ]
+     }
+    ]
+   },
+   {
+    "frets": []
+   }
+  ]
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000002",
+  "start": 30,
+  "instrument": "bass",
+  "text": "",
+  "steps": [
+   {
+    "frets": [
+     {
+      "string": 3,
+      "fret": 2
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000003",
+  "instrument": "guitar",
+  "text": "Cela pesma",
+  "steps": []
+ }
+]

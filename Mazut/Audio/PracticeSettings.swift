@@ -53,19 +53,15 @@ nonisolated enum PracticeStore {
     }
 
     static func load(songID: String) -> PracticeSettings {
-        guard let url = fileURL(for: songID),
-              let data = try? Data(contentsOf: url),
-              let settings = try? JSONDecoder().decode(PracticeSettings.self, from: data)
-        else { return PracticeSettings() }
-        return settings
+        fileURL(for: songID).flatMap { UserFile.read(PracticeSettings.self, from: $0) } ?? PracticeSettings()
     }
 
     static func save(_ settings: PracticeSettings, songID: String) {
         guard let url = fileURL(for: songID) else { return }
         if settings.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-        } else if let data = try? JSONEncoder().encode(settings) {
-            try? data.write(to: url)
+            UserFile.remove(url)
+        } else {
+            UserFile.write(settings, to: url)
         }
     }
 }
